@@ -34,10 +34,31 @@
         "type": "github"
       }
     },
+    "pgroll-generator": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1,
+        "narHash": "sha256-Y54Xn9ZviUHpKlBjqnLA62vuiETsmwfHI4KTZ7YtP8g=",
+        "path": "./tools/pgroll-generator",
+        "type": "path"
+      },
+      "original": {
+        "path": "./tools/pgroll-generator",
+        "type": "path"
+      }
+    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "pgroll-generator": "pgroll-generator"
       }
     },
     "systems": {

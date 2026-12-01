@@ -11,6 +11,9 @@
     #
     # The tool must then also be listed in `toolInputs` below, otherwise its
     # package and runnable app are not exposed by this flake.
+    pgroll-generator.url = "path:./tools/pgroll-generator";
+    pgroll-generator.inputs.nixpkgs.follows = "nixpkgs";
+    pgroll-generator.inputs.flake-utils.follows = "flake-utils";
   };
 
   outputs = { self, nixpkgs, flake-utils, ... }@inputs:
@@ -22,6 +25,7 @@
         # Add new tools here as well as to `inputs` above.
         toolInputs = {
           # jsonfmt = inputs.jsonfmt;
+          pgroll-generator = inputs.pgroll-generator;
         };
 
         # The packaged (buildable) version of each tool.

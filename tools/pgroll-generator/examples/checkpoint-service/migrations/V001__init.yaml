@@ -1,0 +1,69 @@
+operations:
+  - create_table:
+      columns:
+        - name: id
+          type: bigint
+        - name: group_id
+          type: bigint
+          unique: true
+        - name: checkpoint_names
+          type: text[]
+      constraints:
+        - columns:
+            - id
+          name: pk_check_point_names
+          type: primary_key
+      name: check_point_names
+  - create_table:
+      columns:
+        - name: id
+          type: bigint
+        - name: group_id
+          type: bigint
+        - name: group_user_id
+          type: bigint
+        - name: created_date
+          type: date
+        - name: start_time
+          type: time(6)
+        - name: duration_minutes
+          type: integer
+        - name: name
+          nullable: true
+          type: varchar(255)
+      constraints:
+        - columns:
+            - id
+          name: pk_checkpoint_sessions
+          type: primary_key
+      name: checkpoint_sessions
+  - create_table:
+      columns:
+        - name: id
+          type: bigint
+        - name: checkpoint_session_id
+          type: bigint
+          references:
+            name: fk_check_point_checkpoint_session_id
+            table: checkpoint_sessions
+            column: id
+        - name: group_user_id
+          type: bigint
+        - name: impediment
+          nullable: true
+          type: text
+        - name: presence
+          nullable: true
+          type: integer
+        - name: stars
+          nullable: true
+          type: integer
+        - name: comment
+          nullable: true
+          type: text
+      constraints:
+        - columns:
+            - id
+          name: pk_check_point
+          type: primary_key
+      name: check_point

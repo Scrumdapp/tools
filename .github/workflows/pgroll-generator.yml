@@ -1,0 +1,110 @@
+name: pgroll-generator CI
+
+on:
+  push:
+    paths:
+      - "tools/pgroll-generator/**"
+      - ".github/workflows/pgroll-generator.yml"
+  pull_request:
+    paths:
+      - "tools/pgroll-generator/**"
+      - ".github/workflows/pgroll-generator.yml"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: tools/pgroll-generator
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pyyaml
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: CLI smoke test
+        run: |
+          python -m pgrollgen --version
+          python -m pgrollgen generate --config examples/checkpoint-service/pgrollgen.toml --check
+
+  pgroll:
+    name: pgroll integration (${{ matrix.fixture }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [java-app, cycle-app, identity-app, checkpoint-service]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d app"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pyyaml
+
+      - name: Download pgroll 0.16.3
+        run: |
+          curl -fsSL https://github.com/xataio/pgroll/releases/download/v0.16.3/pgroll.linux.amd64 -o /usr/local/bin/pgroll
+          chmod +x /usr/local/bin/pgroll
+          pgroll --version
+
+      - name: Apply generated migrations with pgroll
+        env:
+          PGROLL_BIN: /usr/local/bin/pgroll
+          PGROLL_TEST_URL: postgres://postgres:postgres@localhost:5432/app?sslmode=disable
+          PGROLL_FIXTURE: ${{ matrix.fixture }}
+        run: python -m unittest tests.test_pgroll_integration -v
+
+  nix:
+    name: nix build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build package and run tests as a Nix check
+        run: nix build .#default .#checks.x86_64-linux.default -L

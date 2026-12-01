@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.devenv/
+.direnv/
+.pytest_cache/
+result
+result-*
+.coverage
+htmlcov/
+build/
+dist/
+# Generated artifacts from tests that run in place:
+tests/fixtures/*/migrations/
+tests/fixtures/*/.pgroll-generator.json

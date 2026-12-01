@@ -1,0 +1,21 @@
+# Example configuration for the Scrumdapp checkpoint-service entities.
+[source]
+roots = ["src/main/kotlin", "src/main/java"]
+include = ["**/*.java", "**/*.kt"]
+exclude = ["build/**", "test/**"]
+
+[migrations]
+directory = "migrations"
+filename = "V{version:03d}__{name}.yaml"
+ledger = ".pgroll-generator.json"
+[naming]
+strategy = "spring"
+primary_key = "pk_{table}"
+foreign_key = "fk_{table}_{column}"
+
+[sequences]
+mode = "per-entity"
+pattern = "{table}_seq"
+allocation_size = 50
+initial_value = 1
+auto_strategy = "sequence"

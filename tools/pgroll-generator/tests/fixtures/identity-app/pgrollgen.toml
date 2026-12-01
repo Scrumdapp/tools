@@ -1,0 +1,11 @@
+[source]
+roots = ["src/main/java"]
+
+[migrations]
+directory = "migrations"
+filename = "V{version:03d}__{name}.yaml"
+
+[sequences]
+mode = "per-entity"
+allocation_size = 50
+auto_strategy = "sequence"
