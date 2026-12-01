@@ -1,0 +1,55 @@
+{
+  description = "Scrumdapp tools — aggregate flake for every tool in this repository";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+
+    # Register every tool by adding one input per tool directory:
+    #
+    #   jsonfmt.url = "path:./tools/jsonfmt";
+    #
+    # The tool must then also be listed in `toolInputs` below, otherwise its
+    # package and runnable app are not exposed by this flake.
+  };
+
+  outputs = { self, nixpkgs, flake-utils, ... }@inputs:
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+
+        # Every tool in ./tools/<tool> with its own flake.
+        # Add new tools here as well as to `inputs` above.
+        toolInputs = {
+          # jsonfmt = inputs.jsonfmt;
+        };
+
+        # The packaged (buildable) version of each tool.
+        packages = builtins.mapAttrs
+          (_: tool: tool.packages.${system}.default)
+          toolInputs;
+
+        # The packaged (runnable) version of each tool.
+        # Uses the tool's own `apps.<system>.default` when it defines one and
+        # otherwise runs the default package's main program.
+        apps = builtins.mapAttrs
+          (name: tool:
+            tool.apps.${system}.default or {
+              type = "app";
+              program = "${tool.packages.${system}.default}/bin/${
+                tool.packages.${system}.default.meta.mainProgram or name
+              }";
+            })
+          toolInputs;
+      in
+      {
+        inherit packages apps;
+
+        # `nix flake check` builds every registered tool.
+        checks = packages;
+
+        devShells.default = pkgs.mkShell {
+          packages = with pkgs; [ git nix ];
+        };
+      });
+}
