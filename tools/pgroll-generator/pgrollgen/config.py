@@ -1,8 +1,8 @@
 """Configuration loading for pgroll-generator.
 
 The canonical configuration format is TOML (Python 3.11+ has ``tomllib`` in the
-standard library, so the tool has no runtime dependencies).  JSON works too,
-and YAML is supported when PyYAML happens to be installed.
+standard library, so the tool has no runtime dependencies).  JSON and YAML work
+out of the box too.
 """
 
 from __future__ import annotations
@@ -105,7 +105,6 @@ class SourceConfig:
 class MigrationsConfig:
     directory: str = "migrations"
     filename: str = "V{version:03d}__{name}.yaml"
-    ledger: str = ".pgroll-generator.json"
     version_regex: str = r"(?i)^v?(\d+)(?:__|_|-)"
     start_version: int = 1
     max_name_length: int = 60
@@ -177,13 +176,6 @@ class Config:
     @property
     def migrations_dir(self) -> Path:
         return (self.root / self.migrations.directory).resolve()
-
-    @property
-    def ledger_path(self) -> Path:
-        # The ledger lives outside the pgroll migrations directory: pgroll reads
-        # every JSON/YAML file in that directory and would try to apply the
-        # ledger as a migration.
-        return (self.root / self.migrations.ledger).resolve()
 
     def source_paths(self) -> list[Path]:
         paths: list[Path] = []
@@ -260,7 +252,6 @@ class Config:
             "migrations": {
                 "directory": self.migrations.directory,
                 "filename": self.migrations.filename,
-                "ledger": self.migrations.ledger,
                 "version_regex": self.migrations.version_regex,
                 "start_version": self.migrations.start_version,
                 "max_name_length": self.migrations.max_name_length,
@@ -378,16 +369,11 @@ def _read_config_file(path: Path) -> dict[str, Any]:
             raise ConfigError(f"invalid JSON in {path}: {exc}") from exc
         return data
     if suffix in {".yaml", ".yml"}:
+        from .yamlgen import load_yaml
+
         try:
-            import yaml  # type: ignore
-        except ImportError as exc:  # pragma: no cover - optional dependency
-            raise ConfigError(
-                f"{path} is YAML, but PyYAML is not installed. "
-                "Use pgrollgen.toml or pip install pyyaml."
-            ) from exc
-        try:
-            data = yaml.safe_load(text) or {}
-        except Exception as exc:  # pragma: no cover - library specific
+            data = load_yaml(text) or {}
+        except ValueError as exc:
             raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
         if not isinstance(data, dict):
             raise ConfigError(f"configuration in {path} must be a mapping")
@@ -578,15 +564,6 @@ def _validate_config(config: Config) -> None:
         raise ConfigError(f"invalid migrations.filename: {exc}") from exc
     if not config.migrations.directory:
         raise ConfigError("migrations.directory must not be empty")
-    try:
-        config.ledger_path.relative_to(config.migrations_dir)
-    except ValueError:
-        pass
-    else:
-        raise ConfigError(
-            "migrations.ledger must be outside migrations.directory; pgroll reads every "
-            "JSON/YAML file in the migration directory"
-        )
 
 
 def render_default_config() -> str:
@@ -608,10 +585,6 @@ exclude = ["build/**", "target/**", "out/**", "test/**", "tests/**"]
 # pgroll migration directory.  Generated files use the V001__name.yaml format.
 directory = "migrations"
 filename = "V{version:03d}__{name}.yaml"
-# Local ledger used to track the entity schema at the last generated migration.
-# Keep it outside the migrations directory: pgroll reads every JSON/YAML file in
-# that directory as a migration.
-ledger = ".pgroll-generator.json"
 start_version = 1
 
 # Destructive changes are refused unless explicitly enabled.

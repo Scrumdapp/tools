@@ -1,8 +1,8 @@
 """In-memory representation of a JPA schema and its pgroll state.
 
-The classes in this module are deliberately plain dataclasses.  They are
-serialised into the ledger (``.pgroll-generator.json``) so the next run can
-compute a delta without connecting to the database.
+The classes in this module are deliberately plain dataclasses used for both the
+schema extracted from JPA entities and the schema reconstructed by replaying
+existing pgroll migration files.
 """
 
 from __future__ import annotations

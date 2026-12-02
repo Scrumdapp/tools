@@ -16,7 +16,7 @@ Spring's camel-case-to-underscore naming.
 Regenerate from scratch:
 
 ```bash
-rm -rf migrations .pgroll-generator.json
+rm -rf migrations
 python -m pgrollgen generate -c examples/checkpoint-service/pgrollgen.toml
 ```
 
@@ -29,5 +29,5 @@ Expected output includes:
 - `check_point_names.checkpoint_names` as `text[]`
 - a `check_point.checkpoint_session_id` foreign key
 
-The committed ledger (`.pgroll-generator.json` next to `pgrollgen.toml`) is what
-makes subsequent `pgrollgen generate` runs incremental.
+Subsequent `pgrollgen generate` runs replay the existing migration files in
+`migrations/` to determine the current schema and emit only the delta.

@@ -9,7 +9,7 @@ repository root.
 python -m unittest discover -s tests -t . -v
 ```
 
-Expected: **91 tests, 1 skipped** (the skip is the opt-in pgroll integration
+Expected: **116 tests, 1 skipped** (the skip is the opt-in pgroll integration
 test unless `PGROLL_BIN`/`PGROLL_TEST_URL` are set).
 
 The same suite was also run on Linux with Python 3.12:

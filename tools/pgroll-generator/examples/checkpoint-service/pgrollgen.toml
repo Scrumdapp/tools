@@ -7,7 +7,7 @@ exclude = ["build/**", "test/**"]
 [migrations]
 directory = "migrations"
 filename = "V{version:03d}__{name}.yaml"
-ledger = ".pgroll-generator.json"
+
 [naming]
 strategy = "spring"
 primary_key = "pk_{table}"

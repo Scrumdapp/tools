@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from .helpers import copy_fixture, ledger_data, migration_files, read_yaml, run_cli
+from .helpers import copy_fixture, migration_files, read_yaml, run_cli
 
 
 class GenerateCliTests(unittest.TestCase):
@@ -17,15 +17,9 @@ class GenerateCliTests(unittest.TestCase):
             [path.name for path in files],
             ["V001__init.yaml", "V002__create_sequences.yaml"],
         )
-        self.assertTrue((root / ".pgroll-generator.json").exists())
+        self.assertFalse((root / ".pgroll-generator.json").exists())
         self.assertFalse((root / "migrations" / ".pgroll-generator.json").exists())
-        self.assertNotIn(b"\r\n", (root / ".pgroll-generator.json").read_bytes())
         self.assertNotIn(b"\r\n", files[0].read_bytes())
-        self.assertNotIn(b"\\", json.dumps(ledger_data(root)["source"]).encode())
-        ledger = ledger_data(root)
-        self.assertEqual(ledger["lastVersion"], 2)
-        self.assertEqual(len(ledger["migrations"]), 2)
-        self.assertIn("users", ledger["schema"]["tables"])
 
         parsed = read_yaml(files[0])
         self.assertEqual(len(parsed["operations"]), 4)
@@ -33,12 +27,11 @@ class GenerateCliTests(unittest.TestCase):
             parsed["operations"][0]["create_table"]["name"], "users"
         )
 
-        ledger_before = (root / ".pgroll-generator.json").read_bytes()
         again = run_cli(root, "generate")
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn("up to date", again.stdout)
         self.assertEqual(len(migration_files(root)), 2)
-        self.assertEqual((root / ".pgroll-generator.json").read_bytes(), ledger_before)
+        self.assertFalse((root / ".pgroll-generator.json").exists())
 
         check = run_cli(root, "generate", "--check")
         self.assertEqual(check.returncode, 0, check.stderr)
@@ -46,6 +39,26 @@ class GenerateCliTests(unittest.TestCase):
         status = run_cli(root, "status")
         self.assertEqual(status.returncode, 0, status.stderr)
         self.assertIn("pending:     none", status.stdout)
+        self.assertNotIn("ledger:", status.stdout)
+
+    def test_all_fixtures_are_idempotent_without_ledger(self):
+        for fixture in ("java-app", "cycle-app", "identity-app", "checkpoint-service"):
+            with self.subTest(fixture=fixture):
+                root = copy_fixture(fixture)
+                first = run_cli(root, "generate")
+                self.assertEqual(first.returncode, 0, first.stderr)
+                self.assertFalse((root / ".pgroll-generator.json").exists())
+                count = len(migration_files(root))
+                self.assertGreater(count, 0)
+
+                second = run_cli(root, "generate", "--check")
+                self.assertEqual(
+                    second.returncode,
+                    0,
+                    f"{fixture} was not idempotent:\n{second.stdout}\n{second.stderr}",
+                )
+                self.assertIn("up to date", second.stdout)
+                self.assertEqual(len(migration_files(root)), count)
 
     def test_check_reports_pending_without_writing(self):
         root = copy_fixture("java-app")
@@ -62,9 +75,15 @@ class GenerateCliTests(unittest.TestCase):
 
         generated = run_cli(root, "generate")
         self.assertEqual(generated.returncode, 0, generated.stderr)
-        self.assertEqual(migration_files(root)[-1].name, "V003__alter_users_display_name.yaml")
+        self.assertEqual(
+            migration_files(root)[-1].name, "V003__alter_users_display_name.yaml"
+        )
 
-    def test_diff_warnings_reach_output(self):
+        # Re-running after alter_column is idempotent.
+        again = run_cli(root, "generate", "--check")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
+    def test_diff_warnings_reach_output_and_column_rename_replays(self):
         root = copy_fixture("java-app")
         run_cli(root, "generate")
         source = root / "src/main/java/com/example/domain/User.java"
@@ -98,6 +117,41 @@ class GenerateCliTests(unittest.TestCase):
             {"table": "users", "from": "display_name", "to": "name"},
         )
 
+        # Re-running after rename_column is idempotent.
+        again = run_cli(root, "generate", "--check")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
+    def test_table_and_sequence_rename_end_to_end(self):
+        root = copy_fixture("checkpoint-service", keep_generated=True)
+        source = (
+            root
+            / "src/main/kotlin/com/scrumdapp/checkpointservice/entities/CheckpointSession.kt"
+        )
+        text = source.read_text(encoding="utf-8").replace(
+            '@Table(name = "checkpoint_sessions")',
+            '@Table(name = "sessions")',
+        )
+        source.write_text(text, encoding="utf-8")
+
+        generated = run_cli(root, "generate")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        files = migration_files(root)
+        self.assertEqual(len(files), 4)
+        self.assertEqual(files[2].name, "V003__rename_checkpoint_sessions_to_sessions.yaml")
+        schema_doc = read_yaml(files[2])
+        self.assertEqual(
+            schema_doc["operations"],
+            [{"rename_table": {"from": "checkpoint_sessions", "to": "sessions"}}],
+        )
+        seq_doc = read_yaml(files[3])
+        self.assertIn(
+            "ALTER SEQUENCE checkpoint_sessions_seq RENAME TO sessions_seq;",
+            seq_doc["operations"][0]["sql"]["up"],
+        )
+
+        again = run_cli(root, "generate", "--check")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
     def test_drops_require_flag(self):
         root = copy_fixture("java-app")
         run_cli(root, "generate")
@@ -121,7 +175,11 @@ class GenerateCliTests(unittest.TestCase):
         self.assertEqual(operation["column"], "display_name")
         self.assertEqual(operation["down"], "NULL")
 
-    def test_json_output_format(self):
+        # Re-running after drop_column is idempotent.
+        again = run_cli(root, "generate", "--check")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
+    def test_json_output_format_and_incremental_replay(self):
         root = copy_fixture("java-app")
         config_path = root / "pgrollgen.toml"
         config_path.write_text(
@@ -138,6 +196,9 @@ class GenerateCliTests(unittest.TestCase):
         self.assertIn("operations", parsed)
         self.assertEqual(parsed["operations"][0]["create_table"]["name"], "users")
 
+        check = run_cli(root, "generate", "--check")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_dry_run_prints_without_writing(self):
         root = copy_fixture("java-app")
         result = run_cli(root, "generate", "--dry-run")
@@ -152,29 +213,22 @@ class GenerateCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(len(payload["written"]), 2)
-        self.assertFalse(payload["adopted"])
+        self.assertNotIn("adopted", payload)
 
 
-class AdoptCliTests(unittest.TestCase):
-    def test_adopt_existing_then_continue_numbering(self):
+class ExistingMigrationsCliTests(unittest.TestCase):
+    def test_existing_migrations_work_directly_without_ledger(self):
         root = copy_fixture("checkpoint-service", keep_generated=True)
-        ledger = root / ".pgroll-generator.json"
-        ledger.unlink()
-        # Existing migrations V001/V002 are present, but no ledger.
-        refused = run_cli(root, "generate")
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("pgrollgen adopt", refused.stderr)
-
-        adopted = run_cli(root, "adopt")
-        self.assertEqual(adopted.returncode, 0, adopted.stderr)
-        self.assertTrue(ledger.exists())
-        self.assertEqual(ledger_data(root)["lastVersion"], 2)
+        self.assertFalse((root / ".pgroll-generator.json").exists())
 
         no_change = run_cli(root, "generate")
         self.assertEqual(no_change.returncode, 0, no_change.stderr)
         self.assertIn("up to date", no_change.stdout)
 
-        source = root / "src/main/kotlin/com/scrumdapp/checkpointservice/entities/CheckpointSession.kt"
+        source = (
+            root
+            / "src/main/kotlin/com/scrumdapp/checkpointservice/entities/CheckpointSession.kt"
+        )
         text = source.read_text(encoding="utf-8").replace(
             "var name: String? = null",
             'var name: String? = null\n\n    @Column(name = "location")\n    var location: String? = null',
@@ -186,14 +240,11 @@ class AdoptCliTests(unittest.TestCase):
             migration_files(root)[-1].name,
             "V003__add_checkpoint_sessions_location.yaml",
         )
+        self.assertFalse((root / ".pgroll-generator.json").exists())
 
-    def test_generate_adopt_existing_flag(self):
-        root = copy_fixture("checkpoint-service", keep_generated=True)
-        (root / ".pgroll-generator.json").unlink()
-        result = run_cli(root, "generate", "--adopt-existing")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("adopted 2 existing migration", result.stdout)
-        self.assertEqual(ledger_data(root)["lastVersion"], 2)
+        # Re-running is immediately up to date.
+        check = run_cli(root, "generate", "--check")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_manual_versions_continue_numbering(self):
         root = copy_fixture("java-app")
@@ -202,30 +253,30 @@ class AdoptCliTests(unittest.TestCase):
         (migrations / "V005__previous.yaml").write_text(
             "operations:\n  - sql:\n      up: SELECT 1;\n", encoding="utf-8"
         )
-        adopted = run_cli(root, "adopt")
-        self.assertEqual(adopted.returncode, 0, adopted.stderr)
-        self.assertEqual(ledger_data(root)["lastVersion"], 5)
 
-        source = root / "src/main/java/com/example/domain/User.java"
-        text = source.read_text(encoding="utf-8").replace(
-            '    @Column(name = "display_name", length = 100)',
-            '    @Column(name = "display_name", length = 140)',
-        )
-        source.write_text(text, encoding="utf-8")
         result = run_cli(root, "generate")
         self.assertEqual(result.returncode, 0, result.stderr)
+        files = migration_files(root)
         self.assertEqual(
-            migration_files(root)[-1].name, "V006__alter_users_display_name.yaml"
+            [f.name for f in files],
+            [
+                "V005__previous.yaml",
+                "V006__create_2_tables.yaml",
+                "V007__create_users_id_seq.yaml",
+            ],
         )
+
+        check = run_cli(root, "generate", "--check")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
 
 class StatusCliTests(unittest.TestCase):
-    def test_status_without_ledger_and_existing_migrations(self):
+    def test_status_on_existing_migrations_without_ledger(self):
         root = copy_fixture("checkpoint-service", keep_generated=True)
-        (root / ".pgroll-generator.json").unlink()
         result = run_cli(root, "status")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("without a ledger", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 existing, next V003", result.stdout)
+        self.assertIn("pending:     none", result.stdout)
 
     def test_status_json(self):
         root = copy_fixture("java-app")
@@ -235,7 +286,21 @@ class StatusCliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["tables"], 2)
         self.assertEqual(payload["existingMigrations"], 2)
+        self.assertEqual(payload["lastVersion"], 2)
+        self.assertEqual(payload["nextVersion"], 3)
         self.assertEqual(payload["pending"], [])
+        self.assertNotIn("ledger", payload)
+
+    def test_corrupt_migration_reports_error(self):
+        root = copy_fixture("java-app")
+        migrations = root / "migrations"
+        migrations.mkdir()
+        (migrations / "V001__broken.yaml").write_text(
+            "operations: not-a-list\n", encoding="utf-8"
+        )
+        result = run_cli(root, "status")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("'operations' must be a list", result.stdout)
 
     def test_duplicate_versions_error(self):
         root = copy_fixture("java-app")
@@ -256,7 +321,9 @@ class InitCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((root / "pgrollgen.toml").exists())
         self.assertTrue((root / "migrations").is_dir())
-        self.assertIn("[sequences]", (root / "pgrollgen.toml").read_text(encoding="utf-8"))
+        config_text = (root / "pgrollgen.toml").read_text(encoding="utf-8")
+        self.assertIn("[sequences]", config_text)
+        self.assertNotIn("ledger", config_text)
 
 
 if __name__ == "__main__":

@@ -44,15 +44,14 @@
         ]
       },
       "locked": {
-        "lastModified": 1,
-        "narHash": "sha256-Y54Xn9ZviUHpKlBjqnLA62vuiETsmwfHI4KTZ7YtP8g=",
         "path": "./tools/pgroll-generator",
         "type": "path"
       },
       "original": {
         "path": "./tools/pgroll-generator",
         "type": "path"
-      }
+      },
+      "parent": []
     },
     "root": {
       "inputs": {

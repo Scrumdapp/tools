@@ -38,8 +38,6 @@ def scan_migrations(config: Config) -> tuple[list[MigrationFile], list[str]]:
     for path in sorted(directory.iterdir(), key=lambda item: item.name):
         if not path.is_file():
             continue
-        if path.name == config.migrations.ledger:
-            continue
         if path.suffix.lower() not in _MIGRATION_SUFFIXES:
             continue
         match = regex.match(path.stem)
@@ -73,9 +71,9 @@ def scan_migrations(config: Config) -> tuple[list[MigrationFile], list[str]]:
     return files, warnings
 
 
-def next_version(config: Config, files: list[MigrationFile], last_version: int = 0) -> int:
+def next_version(config: Config, files: list[MigrationFile]) -> int:
     maximum = max(
-        [config.migrations.start_version - 1, last_version]
+        [config.migrations.start_version - 1]
         + [file.version for file in files]
     )
     return maximum + 1

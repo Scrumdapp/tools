@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from pgrollgen.yamlgen import dump_migration, dump_yaml
+from pgrollgen.yamlgen import dump_migration, dump_yaml, load_yaml
 
 
 class YamlEmitterTests(unittest.TestCase):
@@ -86,16 +86,245 @@ operations:
             },
             {"sql": {"up": "SELECT 1;\nSELECT 2;\n"}},
         ]
-        parsed = yaml.safe_load(dump_migration(operations))
+        dumped = dump_migration(operations)
+        parsed = yaml.safe_load(dumped)
         self.assertEqual(parsed["operations"][0], operations[0])
         self.assertEqual(parsed["operations"][1]["add_column"]["up"], "''")
         self.assertEqual(parsed["operations"][2]["sql"]["up"], "SELECT 1;\nSELECT 2;\n")
+        self.assertEqual(load_yaml(dumped), parsed)
 
     def test_reserved_scalars_are_quoted(self):
         text = dump_yaml({"value": "null", "truth": "true", "number": "123"})
         self.assertIn("value: 'null'", text)
         self.assertIn("truth: 'true'", text)
         self.assertIn("number: '123'", text)
+
+
+class YamlLoaderTests(unittest.TestCase):
+    def test_empty_and_comments_only(self):
+        self.assertIsNone(load_yaml(""))
+        self.assertIsNone(load_yaml("   # just a comment\n\n# another\n"))
+        self.assertIsNone(load_yaml("---\n...\n"))
+
+    def test_scalars_and_quoting(self):
+        doc = """
+        str_plain: hello world
+        str_hash: foo#bar # trailing comment
+        str_single: 'it''s ''quoted'''
+        str_double: "line1\\nline2\\t\\"q\\"\\\\\\u0041"
+        bool_t: true
+        bool_f: false
+        none_null: null
+        none_tilde: ~
+        none_empty:
+        int_pos: 42
+        int_neg: -7
+        int_hex: 0x10
+        int_oct: 0o10
+        float_val: 3.14
+        quoted_bool: 'true'
+        quoted_null: "null"
+        quoted_num: '123'
+        """
+        parsed = load_yaml(doc)
+        self.assertEqual(
+            parsed,
+            {
+                "str_plain": "hello world",
+                "str_hash": "foo#bar",
+                "str_single": "it's 'quoted'",
+                "str_double": 'line1\nline2\t"q"\\A',
+                "bool_t": True,
+                "bool_f": False,
+                "none_null": None,
+                "none_tilde": None,
+                "none_empty": None,
+                "int_pos": 42,
+                "int_neg": -7,
+                "int_hex": 16,
+                "int_oct": 8,
+                "float_val": 3.14,
+                "quoted_bool": "true",
+                "quoted_null": "null",
+                "quoted_num": "123",
+            },
+        )
+
+    def test_same_indent_sequence_under_mapping_key(self):
+        doc = """
+operations:
+- create_table:
+    name: users
+    columns:
+    - name: id
+      type: bigint
+      pk: true
+    constraints:
+    - name: pk_users
+      type: primary_key
+      columns:
+      - id
+"""
+        parsed = load_yaml(doc)
+        self.assertEqual(
+            parsed,
+            {
+                "operations": [
+                    {
+                        "create_table": {
+                            "name": "users",
+                            "columns": [
+                                {"name": "id", "type": "bigint", "pk": True}
+                            ],
+                            "constraints": [
+                                {
+                                    "name": "pk_users",
+                                    "type": "primary_key",
+                                    "columns": ["id"],
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    def test_flow_collections_and_multiline_flow(self):
+        doc = """
+empty_map: {}
+empty_list: []
+inline: {a: 1, b: [true, null, 'x, y'], c: {nested: "z: 1"}}
+multiline_list: [
+  "one",
+  'two',
+  {k: v},
+]
+"""
+        parsed = load_yaml(doc)
+        self.assertEqual(
+            parsed,
+            {
+                "empty_map": {},
+                "empty_list": [],
+                "inline": {"a": 1, "b": [True, None, "x, y"], "c": {"nested": "z: 1"}},
+                "multiline_list": ["one", "two", {"k": "v"}],
+            },
+        )
+
+    def test_block_scalars_literal_and_folded(self):
+        doc = """
+lit_clip: |
+  line 1
+
+  line 2
+
+lit_strip: |-
+  line 1
+  line 2
+
+lit_keep: |+
+  line 1
+
+folded_strip: >-
+  hello
+  world
+
+  next para
+lit_indent: |2
+    indented
+  base
+"""
+        parsed = load_yaml(doc)
+        self.assertEqual(parsed["lit_clip"], "line 1\n\nline 2\n")
+        self.assertEqual(parsed["lit_strip"], "line 1\nline 2")
+        self.assertEqual(parsed["lit_keep"], "line 1\n\n")
+        self.assertEqual(parsed["folded_strip"], "hello world\nnext para")
+        self.assertEqual(parsed["lit_indent"], "  indented\nbase\n")
+
+    def test_document_markers_and_comments(self):
+        doc = """---
+# leading comment
+operations:
+  - sql: # comment on mapping key
+      up: | # comment after block indicator
+        CREATE SEQUENCE foo_seq;
+...
+"""
+        parsed = load_yaml(doc)
+        self.assertEqual(
+            parsed,
+            {"operations": [{"sql": {"up": "CREATE SEQUENCE foo_seq;\n"}}]},
+        )
+
+    def test_differential_against_pyyaml(self):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover - optional
+            self.skipTest("PyYAML is not installed")
+
+        samples = [
+            """
+operations:
+  - create_table:
+      name: orders
+      columns:
+        - name: id
+          type: bigint
+          nullable: false
+        - name: total
+          type: numeric(19, 4)
+          default: "0.00"
+        - name: tags
+          type: text[]
+          default: "'{}'::text[]"
+      constraints:
+        - name: pk_orders
+          type: primary_key
+          columns: [id]
+  - create_index:
+      name: idx_orders_total
+      table: orders
+      columns:
+        total:
+          sort: DESC
+          nulls: LAST
+  - sql:
+      up: |
+        CREATE SEQUENCE IF NOT EXISTS orders_seq START WITH 1 INCREMENT BY 50;
+        ALTER TABLE orders ADD CONSTRAINT chk_orders_total CHECK (total >= 0) NOT VALID;
+""",
+            """
+nested:
+  - - a
+    - b
+  - {}
+  - []
+""",
+            """
+a: |-
+  first
+  second
+b: >
+  folded
+  lines
+
+  paragraph 2
+c: "escaped \\"quote\\" and 'single'"
+d: 'single ''quote'' and "double"'
+""",
+        ]
+        for sample in samples:
+            self.assertEqual(load_yaml(sample), yaml.safe_load(sample))
+
+    def test_invalid_yaml_raises_value_error(self):
+        for bad in [
+            "\tbad: indent\n",
+            'unclosed: "hello\n',
+            "unclosed: [1, 2\n",
+            "unclosed: {a: 1\n",
+        ]:
+            with self.assertRaises(ValueError):
+                load_yaml(bad)
 
 
 if __name__ == "__main__":

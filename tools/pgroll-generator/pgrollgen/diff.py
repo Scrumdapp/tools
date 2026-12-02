@@ -67,8 +67,9 @@ def diff_schemas(old: Schema, new: Schema, config: Config) -> DiffResult:
             # Indexes and columns are dropped with the table.
             del old_tables[old_name]
         else:
+            entity_info = f" (entity {old_table.entity})" if old_table.entity else ""
             ctx.errors.append(
-                f"table {old_name!r} (entity {old_table.entity}) exists in the ledger but "
+                f"table {old_name!r}{entity_info} exists in the existing migrations but "
                 "not in the entities. Set migrations.allow_drop_table = true to drop it, "
                 "or add the entity back."
             )
@@ -139,17 +140,15 @@ def _apply_table_renames(
     if not ctx.config.migrations.allow_renames:
         return
     old_by_entity = {
-        table.entity: name for name, table in old.tables.items()
+        table.entity: name
+        for name, table in old.tables.items()
+        if table.entity
     }
     claimed: set[str] = set()
-    for new_name, new_table in new.tables.items():
-        if new_name in old.tables:
-            continue
-        old_name = old_by_entity.get(new_table.entity)
-        if not old_name or old_name in claimed:
-            continue
-        if new_name in old.tables:
-            continue
+
+    def apply_rename(old_name: str, new_name: str) -> None:
+        if old_name in claimed or new_name in old.tables or old_name not in old.tables:
+            return
         old_table = old.tables.pop(old_name)
         old_table.name = new_name
         old.tables[new_name] = old_table
@@ -173,6 +172,126 @@ def _apply_table_renames(
             f"table renamed from {old_name!r} to {new_name!r}; review the generated "
             "rename_table migration before applying it"
         )
+
+    # First pass: exact entity name match when available.
+    for new_name, new_table in new.tables.items():
+        if new_name in old.tables:
+            continue
+        old_name = old_by_entity.get(new_table.entity)
+        if old_name and old_name not in claimed:
+            apply_rename(old_name, new_name)
+
+    # Second pass: structural column similarity for schemas replayed from migrations.
+    for old_name, new_name in _pair_renamed_tables(old, new, claimed):
+        apply_rename(old_name, new_name)
+
+
+def _pair_renamed_tables(
+    old: Schema, new: Schema, claimed: set[str]
+) -> list[tuple[str, str]]:
+    """Pair vanished old tables with newly appeared tables by column overlap."""
+
+    removed_old = [
+        table
+        for name, table in old.tables.items()
+        if name not in new.tables and name not in claimed and not table.entity
+    ]
+    added_new = [
+        table
+        for name, table in new.tables.items()
+        if name not in old.tables
+    ]
+    if not removed_old or not added_new:
+        return []
+
+    # Count FK redirections from surviving tables (old_ref -> new_ref).
+    fk_redirects: dict[tuple[str, str], int] = {}
+    for table_name in set(old.tables) & set(new.tables):
+        old_table = old.tables[table_name]
+        new_table = new.tables[table_name]
+        for old_col in old_table.columns:
+            if not old_col.references:
+                continue
+            new_col = new_table.column(old_col.name)
+            if not new_col or not new_col.references:
+                continue
+            if old_col.references.table != new_col.references.table:
+                key = (old_col.references.table, new_col.references.table)
+                fk_redirects[key] = fk_redirects.get(key, 0) + 1
+
+    candidates: list[tuple[tuple[int, float, int, int], str, str]] = []
+    for old_t in removed_old:
+        old_cols = {c.name: c for c in old_t.columns}
+        old_pk = set(old_t.primary_key_columns())
+        for new_t in added_new:
+            new_cols = {c.name: c for c in new_t.columns}
+            new_pk = set(new_t.primary_key_columns())
+            union_size = len(set(old_cols) | set(new_cols))
+            if union_size == 0:
+                continue
+            shared_names = set(old_cols) & set(new_cols)
+            if not shared_names:
+                continue
+            shared_non_pk = shared_names - (old_pk & new_pk)
+            exact = sum(
+                1
+                for col_name in shared_names
+                if _type_key(old_cols[col_name].sql_type)
+                == _type_key(new_cols[col_name].sql_type)
+            )
+            jaccard = len(shared_names) / union_size
+            redirects = fk_redirects.get((old_t.name, new_t.name), 0)
+
+            # Count 1-to-1 shape matches among non-shared columns so a simultaneous
+            # table + column rename on a small table is still recognized cleanly.
+            rem_old_shapes: dict[tuple[Any, ...], int] = {}
+            for col_name in set(old_cols) - shared_names:
+                shape = _column_shape(old_cols[col_name])
+                rem_old_shapes[shape] = rem_old_shapes.get(shape, 0) + 1
+            shape_overlap = 0
+            for col_name in set(new_cols) - shared_names:
+                shape = _column_shape(new_cols[col_name])
+                if rem_old_shapes.get(shape, 0) > 0:
+                    rem_old_shapes[shape] -= 1
+                    shape_overlap += 1
+            max_cols = max(len(old_cols), len(new_cols))
+            effective_ratio = (exact + shape_overlap) / max_cols if max_cols else 0.0
+
+            is_match = (
+                (redirects > 0 and jaccard >= 0.5)
+                or (
+                    len(shared_non_pk) >= 1
+                    and jaccard >= 0.6
+                    and exact * 2 >= len(shared_names)
+                )
+                or (
+                    len(shared_non_pk) >= 1
+                    and jaccard >= 0.5
+                    and exact == len(shared_names)
+                    and shape_overlap >= 1
+                    and effective_ratio >= 0.75
+                )
+                or (
+                    redirects > 0
+                    and set(old_cols) == set(new_cols)
+                    and exact == len(old_cols)
+                )
+            )
+            if is_match:
+                score = (redirects, jaccard, exact + shape_overlap, len(shared_non_pk))
+                candidates.append((score, old_t.name, new_t.name))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    pairs: list[tuple[str, str]] = []
+    used_old: set[str] = set()
+    used_new: set[str] = set()
+    for _, old_name, new_name in candidates:
+        if old_name in used_old or new_name in used_new:
+            continue
+        pairs.append((old_name, new_name))
+        used_old.add(old_name)
+        used_new.add(new_name)
+    return pairs
 
 
 def _apply_column_renames(
@@ -202,7 +321,8 @@ def _apply_column_renames(
             if old_table.column(new_column.name) is not None:
                 return False
             # Rename in the working copy so subsequent diffs compare the new name.
-            old_table.fields[new_column.field or ""] = new_column.name
+            if new_column.field:
+                old_table.fields[new_column.field] = new_column.name
             for key, value in list(old_table.fields.items()):
                 if value == old_column_name:
                     if key == new_column.field:
@@ -238,7 +358,7 @@ def _apply_column_renames(
             )
             return True
 
-        # Same property path, changed @Column(name = ...).
+        # Same property path, changed @Column(name = ...) (when field metadata exists).
         for new_column in new_table.columns:
             if not new_column.field:
                 continue
@@ -246,23 +366,38 @@ def _apply_column_renames(
             if old_column_name:
                 apply(old_column_name, new_column)
 
-        # Renamed property: both the field key and the derived column name changed.
-        removed_old = [
-            (field, column_name)
-            for field, column_name in starting_fields.items()
-            if field not in new_field_names
-            and column_name not in claimed
-            and column_name not in new_column_names
-            and old_table.column(column_name) is not None
-        ]
-        added_new = [
-            column
-            for column in new_table.columns
-            if column.field
-            and column.field not in starting_fields
-            and column.name not in claimed
-            and old_table.column(column.name) is None
-        ]
+        # Renamed property or replayed schema without field metadata:
+        # pair vanished old columns with newly appeared columns by shape & position.
+        if starting_fields:
+            removed_old = [
+                (field, column_name)
+                for field, column_name in starting_fields.items()
+                if field not in new_field_names
+                and column_name not in claimed
+                and column_name not in new_column_names
+                and old_table.column(column_name) is not None
+            ]
+            added_new = [
+                column
+                for column in new_table.columns
+                if column.field
+                and column.field not in starting_fields
+                and column.name not in claimed
+                and old_table.column(column.name) is None
+            ]
+        else:
+            removed_old = [
+                (column.name, column.name)
+                for column in old_table.columns
+                if column.name not in claimed
+                and column.name not in new_column_names
+            ]
+            added_new = [
+                column
+                for column in new_table.columns
+                if column.name not in claimed
+                and old_table.column(column.name) is None
+            ]
         for old_column_name, new_column in _pair_renamed_columns(
             removed_old, added_new, old_table, new_table
         ):
@@ -277,11 +412,11 @@ def _pair_renamed_columns(
 ) -> list[tuple[str, Column]]:
     """Pair vanished old columns with newly appeared columns as renames.
 
-    A renamed JPA property changes both the field key in ``Table.fields`` and
-    the physical column name, so there is no shared identifier left.  Pair the
-    leftovers by column shape (type/nullability/default/references/...) and,
-    within a shape group, by their position in the table.  A final one-to-one
-    fallback still detects a rename that also changed the column type.
+    A renamed JPA property or replayed migration schema has no shared field key
+    left between the old and new column names.  Pair the leftovers by column
+    shape (type/nullability/default/references/...) and, within a shape group,
+    by their position in the table.  A final one-to-one fallback still detects
+    a rename that also changed the column type.
     """
 
     if not old_entries or not new_columns:
@@ -341,17 +476,7 @@ def _pair_renamed_columns(
 
 
 def _column_shape(column: Column) -> tuple[Any, ...]:
-    reference = column.references
-    reference_key = (
-        None
-        if reference is None
-        else (
-            reference.table,
-            reference.column,
-            reference.on_delete or "",
-            reference.on_update or "",
-        )
-    )
+    reference_key = _reference_key(column.references)
     identity = column.identity
     identity_key = (
         None
@@ -359,8 +484,9 @@ def _column_shape(column: Column) -> tuple[Any, ...]:
         else (identity.user_specified_values, identity.sequence_options)
     )
     return (
-        " ".join(column.sql_type.lower().split()),
+        _type_key(column.sql_type),
         column.nullable,
+        column.primary_key,
         column.unique,
         column.default,
         reference_key,
@@ -407,9 +533,9 @@ def _diff_columns(
             continue
         if not ctx.config.migrations.allow_drop_column:
             ctx.errors.append(
-                f"column {old_table.name}.{name} exists in the ledger but not in the "
-                "entities. Set migrations.allow_drop_column = true to drop it, or add the "
-                "field back."
+                f"column {old_table.name}.{name} exists in the existing migrations but "
+                "not in the entities. Set migrations.allow_drop_column = true to drop it, "
+                "or add the field back."
             )
             continue
         down = _down_value(old_column, ctx)
@@ -1063,13 +1189,71 @@ def _sequence_migration_name(statements: list[str]) -> str:
 # Helpers
 # ---------------------------------------------------------------------------
 
-_SQL_CREATE_RE = __import__("re").compile(
+_RE = __import__("re")
+_SQL_CREATE_RE = _RE.compile(
     r"CREATE\s+SEQUENCE\s+IF\s+NOT\s+EXISTS\s+[\\\"]?([A-Za-z0-9_$]+)"
 )
+_TYPE_PARAMS_RE = _RE.compile(r"\s*\(\s*([^)]*?)\s*\)")
+
+_PG_TYPE_ALIASES = {
+    "int": "integer",
+    "int4": "integer",
+    "int8": "bigint",
+    "int2": "smallint",
+    "bool": "boolean",
+    "float4": "real",
+    "float8": "double precision",
+    "character varying": "varchar",
+    "character": "char",
+    "bpchar": "char",
+    "decimal": "numeric",
+    "timestamptz": "timestamp with time zone",
+    "timetz": "time with time zone",
+}
 
 
 def _type_key(sql_type: str) -> str:
-    return " ".join(sql_type.lower().split())
+    text = " ".join(sql_type.lower().split())
+    array_suffix = ""
+    while text.endswith("[]"):
+        array_suffix += "[]"
+        text = text[:-2].rstrip()
+
+    # Normalise `timestamp(6) without time zone` -> `timestamp(6)` and
+    # `timestamptz(6)` -> `timestamp(6) with time zone`.
+    tz_match = _RE.fullmatch(
+        r"(timestamp|time|timestamptz|timetz)(?:\s*\(\s*(\d+)\s*\))?"
+        r"(?:\s+(with|without)\s+time\s+zone)?",
+        text,
+    )
+    if tz_match:
+        base, precision, tz_kind = tz_match.groups()
+        prec = f"({precision})" if precision else ""
+        if base == "timestamptz":
+            return f"timestamp{prec} with time zone{array_suffix}"
+        if base == "timetz":
+            return f"time{prec} with time zone{array_suffix}"
+        if tz_kind == "with":
+            return f"{base}{prec} with time zone{array_suffix}"
+        return f"{base}{prec}{array_suffix}"
+
+    # Normalise whitespace inside parameter lists: `numeric(38, 2)` -> `numeric(38,2)`.
+    params = ""
+    param_match = _TYPE_PARAMS_RE.search(text)
+    if param_match and param_match.end() == len(text):
+        inner = ",".join(part.strip() for part in param_match.group(1).split(","))
+        params = f"({inner})"
+        text = text[: param_match.start()].strip()
+
+    text = _PG_TYPE_ALIASES.get(text, text)
+    return f"{text}{params}{array_suffix}"
+
+
+def _normalize_fk_action(action: str | None) -> str:
+    if not action:
+        return ""
+    norm = " ".join(action.replace("_", " ").upper().split())
+    return "" if norm == "NO ACTION" else norm
 
 
 def _reference_key(reference: Reference | None) -> tuple[str, str, str, str] | None:
@@ -1078,8 +1262,8 @@ def _reference_key(reference: Reference | None) -> tuple[str, str, str, str] | N
     return (
         reference.table,
         reference.column,
-        reference.on_delete or "",
-        reference.on_update or "",
+        _normalize_fk_action(reference.on_delete),
+        _normalize_fk_action(reference.on_update),
     )
 
 

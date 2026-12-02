@@ -26,9 +26,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.root, (FIXTURES / "java-app").resolve())
         self.assertEqual(config.source.roots, ["src/main/java"])
         self.assertEqual(config.migrations.directory, "migrations")
-        self.assertEqual(config.ledger_path.name, ".pgroll-generator.json")
-        self.assertEqual(config.ledger_path.parent, config.root)
-        self.assertNotEqual(config.ledger_path.parent, config.migrations_dir)
 
     def test_default_config_parses(self):
         with TemporaryDirectory() as directory:
@@ -38,6 +35,7 @@ class ConfigTests(unittest.TestCase):
             path.write_text(render_default_config(), encoding="utf-8")
             data = tomllib.loads(path.read_text(encoding="utf-8"))
             self.assertIn("source", data)
+            self.assertNotIn("ledger", data["migrations"])
             config = load_config(path)
             self.assertEqual(config.naming.strategy, "spring")
             self.assertEqual(config.sequences.allocation_size, 50)
@@ -97,16 +95,6 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(path)
 
-    def test_ledger_must_be_outside_migrations(self):
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "pgrollgen.toml"
-            path.write_text(
-                "[migrations]\nledger = 'migrations/ledger.json'\n", encoding="utf-8"
-            )
-            with self.assertRaises(ConfigError) as context:
-                load_config(path)
-            self.assertIn("outside", str(context.exception))
-
     def test_spring_boot_2_detection_uses_single_sequence(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -134,10 +122,6 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.migrations.directory, "db/migrations")
 
     def test_yaml_config(self):
-        try:
-            import yaml  # noqa: F401
-        except ImportError:  # pragma: no cover - optional dependency
-            self.skipTest("PyYAML is not installed")
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "src/main/java").mkdir(parents=True)
@@ -164,8 +148,7 @@ class MigrationFileTests(unittest.TestCase):
             config = load_config(root=root)
             files, warnings = scan_migrations(config)
             self.assertEqual([file.version for file in files], [1, 3])
-            self.assertEqual(next_version(config, files, 0), 4)
-            self.assertEqual(next_version(config, files, 10), 11)
+            self.assertEqual(next_version(config, files), 4)
             self.assertTrue(any("README.yaml" in warning for warning in warnings))
 
     def test_duplicate_versions_are_rejected(self):

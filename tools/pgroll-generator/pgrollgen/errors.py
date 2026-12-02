@@ -19,5 +19,5 @@ class GenerationError(PgrollGenError):
     """A schema change cannot be represented safely as a pgroll migration."""
 
 
-class LedgerError(PgrollGenError):
-    """The local migration ledger is missing or corrupt."""
+class MigrationError(PgrollGenError):
+    """An existing migration file could not be read or replayed."""

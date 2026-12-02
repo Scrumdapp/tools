@@ -1,4 +1,4 @@
-"""Generation orchestration: parse, diff, number, write, and record."""
+"""Generation orchestration: replay existing migrations, parse entities, diff, number and write."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from pathlib import Path
 
 from .config import Config
 from .diff import DiffResult, diff_schemas
-from .errors import GenerationError, LedgerError
+from .errors import GenerationError
 from .extract import ExtractionResult, extract_schema
-from .ledger import Ledger, fingerprint_source_files
 from .migrations import MigrationFile, next_version, render_filename, scan_migrations
 from .model import Schema
+from .replay import replay_migrations
 from .yamlgen import dump_migration
 
 
@@ -30,11 +30,9 @@ class GenerationPlan:
     files: list[PlannedFile] = dc_field(default_factory=list)
     diff: DiffResult | None = None
     schema: Schema = dc_field(default_factory=Schema)
+    current_schema: Schema = dc_field(default_factory=Schema)
     warnings: list[str] = dc_field(default_factory=list)
     existing_files: list[MigrationFile] = dc_field(default_factory=list)
-    ledger: Ledger | None = None
-    adopted: bool = False
-    ledger_path: Path | None = None
 
     @property
     def has_changes(self) -> bool:
@@ -44,57 +42,33 @@ class GenerationPlan:
 def build_plan(
     config: Config,
     *,
-    allow_adopt_existing: bool = False,
     name: str | None = None,
 ) -> GenerationPlan:
     files, scan_warnings = scan_migrations(config)
-    ledger = Ledger.load(config.ledger_path)
+    replayed = replay_migrations(files, config)
     extraction: ExtractionResult = extract_schema(config)
     schema = extraction.schema
-    source_hashes = fingerprint_source_files(config)
-    initial = False
+    old_schema = replayed.schema
+    initial = not files
 
-    if ledger is None:
-        if files:
-            if not allow_adopt_existing:
-                raise LedgerError(
-                    f"{config.migrations_dir} already contains {len(files)} pgroll "
-                    "migration(s), but no ledger was found. Run "
-                    "`pgrollgen adopt` first (or `pgrollgen generate --adopt-existing`) "
-                    "so pgroll-generator records the current entity schema as its "
-                    "starting point."
-                )
-            ledger = Ledger.adopt(schema, files, source_hashes)
-            plan = GenerationPlan(
-                diff=None,
-                schema=schema,
-                warnings=scan_warnings + extraction.warnings,
-                existing_files=files,
-                ledger=ledger,
-                adopted=True,
-                ledger_path=config.ledger_path,
-            )
-            return plan
-        ledger = Ledger(last_version=config.migrations.start_version - 1)
-        initial = True
+    warnings = (
+        list(scan_warnings)
+        + list(replayed.warnings)
+        + list(extraction.warnings)
+    )
 
-    warnings = list(scan_warnings) + list(extraction.warnings)
-    warnings.extend(_ledger_warnings(config, ledger, files))
-
-    old_schema = ledger.schema
     diff = diff_schemas(old_schema, schema, config)
     warnings.extend(diff.warnings)
 
     plan = GenerationPlan(
         diff=diff,
         schema=schema,
+        current_schema=old_schema,
         warnings=warnings,
         existing_files=files,
-        ledger=ledger,
-        ledger_path=config.ledger_path,
     )
 
-    version = next_version(config, files, ledger.last_version)
+    version = next_version(config, files)
     file_specs: list[tuple[str, str, list[dict[str, object]]]] = []
     if diff.has_schema_changes:
         schema_name = name or ("init" if initial else diff.schema_name)
@@ -145,100 +119,18 @@ def _render_migration(operations: list[dict[str, object]], filename: str) -> str
 
 
 def write_plan(config: Config, plan: GenerationPlan) -> list[Path]:
-    if plan.adopted:
-        if plan.ledger is None or plan.ledger_path is None:
-            raise GenerationError("internal error: adoption plan has no ledger")
-        plan.ledger.save(plan.ledger_path)
-        return []
-
     if not plan.files:
-        # Keep the source hashes fresh so `status` stays quiet after whitespace
-        # changes, but never bump the schema version or touch the ledger when
-        # nothing changed.
-        if plan.ledger is not None and plan.ledger_path is not None:
-            new_source = fingerprint_source_files(config)
-            if plan.ledger.source != new_source:
-                plan.ledger.source = new_source
-                plan.ledger.save(plan.ledger_path)
         return []
 
     config.migrations_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    ledger = plan.ledger or Ledger()
     for item in plan.files:
         path = config.migrations_dir / item.filename
         if path.exists():
             raise GenerationError(f"refusing to overwrite existing migration {path}")
         path.write_text(item.content, encoding="utf-8", newline="\n")
-        ledger.record(
-            version=item.version,
-            filename=item.filename,
-            name=item.name,
-            content=item.content,
-            schema=plan.schema,
-            source_hashes=fingerprint_source_files(config),
-        )
         written.append(path)
-    if plan.ledger_path is None:
-        raise GenerationError("internal error: plan has no ledger path")
-    ledger.save(plan.ledger_path)
     return written
-
-
-def adopt(config: Config, *, force: bool = False) -> Ledger:
-    files, _warnings = scan_migrations(config)
-    if not files and not force:
-        raise GenerationError(
-            "there are no existing migrations to adopt. Run `pgrollgen generate` to "
-            "create the initial migration instead."
-        )
-    existing = Ledger.load(config.ledger_path)
-    if existing is not None and not force:
-        raise GenerationError(
-            f"a ledger already exists at {config.ledger_path}; pass --force to replace it"
-        )
-    extraction = extract_schema(config)
-    ledger = Ledger.adopt(
-        extraction.schema, files, fingerprint_source_files(config)
-    )
-    ledger.save(config.ledger_path)
-    return ledger
-
-
-def _ledger_warnings(
-    config: Config, ledger: Ledger, files: list[MigrationFile]
-) -> list[str]:
-    warnings: list[str] = []
-    tracked = ledger.migration_files()
-    disk = {file.path.name for file in files}
-    for missing in sorted(tracked - disk):
-        warnings.append(
-            f"{missing}: recorded in the ledger but missing from the migrations directory"
-        )
-    for file in files:
-        if file.path.name not in tracked:
-            warnings.append(
-                f"{file.path.name}: exists on disk but is not recorded in the ledger; "
-                "it was not generated by pgroll-generator or the ledger is stale"
-            )
-        else:
-            fingerprint = ledger.fingerprint_for(file.path.name)
-            if fingerprint and fingerprint != _fingerprint_path(file.path):
-                warnings.append(
-                    f"{file.path.name}: contents differ from the fingerprint recorded in "
-                    "the ledger (was it edited manually?)"
-                )
-    return warnings
-
-
-def _fingerprint_path(path: Path) -> str:
-    import hashlib
-
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return "sha256:" + digest.hexdigest()
 
 
 def summarize_operations(plan: GenerationPlan) -> list[str]:
@@ -287,12 +179,6 @@ def summarize_operations(plan: GenerationPlan) -> list[str]:
 def print_plan(plan: GenerationPlan, *, dry_run: bool) -> None:
     for warning in plan.warnings:
         print(f"warning: {warning}")
-    if plan.adopted:
-        print(
-            f"adopted {len(plan.existing_files)} existing migration(s) at version "
-            f"{plan.ledger.last_version if plan.ledger else 0}; no migration generated"
-        )
-        return
     if not plan.files:
         print("up to date: no changes")
         return

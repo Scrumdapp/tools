@@ -3,19 +3,22 @@
 `pgroll-generator` is a pipeline of small, testable stages.
 
 ```text
-Java/Kotlin files
-      │  javasrc.py (tokens, annotations, classes, Kotlin properties)
-      ▼
-   JavaType[]
-      │  extract.py (JPA semantics, naming, types, sequences)
-      ▼
-   Schema {tables, sequences}
-      │  diff.py (old ledger schema vs new schema)
-      ▼
-   DiffResult {schema operations, isolated SQL, warnings}
-      │  generate.py (versioning, filenames, ledger)
-      ▼
-   migrations/V006__name.yaml + .pgroll-generator.json
+Java/Kotlin files                      migrations/V001..V005.yaml
+      │  javasrc.py                          │  replay.py (YAML/JSON + SQL)
+      ▼                                      ▼
+   JavaType[]                        old Schema {tables, sequences}
+      │  extract.py                          │
+      ▼                                      │
+new Schema {tables, sequences}               │
+      └──────────────┬───────────────────────┘
+                     ▼
+              diff.py (old vs new)
+                     │
+                     ▼
+      DiffResult {schema operations, isolated SQL, warnings}
+                     │  generate.py (versioning, filenames)
+                     ▼
+         migrations/V006__name.yaml
 ```
 
 ## Source reader
@@ -49,8 +52,28 @@ Kotlin statements are newline terminated; Java declarations are terminated by
 - `@GeneratedValue` is resolved using field-level, class-level and global
   `@SequenceGenerator` definitions
 
-The result is serialisable and is stored in the ledger. That snapshot, not the
-database, is the source of truth for the next diff.
+## Migration replay and versioning
+
+`pgroll-generator` does not keep a separate ledger file. Instead, `replay.py`
+reconstructs the current database schema directly from the existing files in
+`migrations/`:
+
+1. scan existing migration files in version order and reject duplicate version
+   numbers
+2. parse each YAML or JSON migration file using the built-in pure-Python YAML
+   loader (`yamlgen.load_yaml`) or `json.loads`
+3. replay structured pgroll operations (`create_table`, `drop_table`,
+   `rename_table`, `add_column`, `drop_column`, `rename_column`,
+   `alter_column`, `create_index`, `drop_index`, `create_constraint`,
+   `drop_constraint`) and raw `sql` statements (`CREATE/ALTER/DROP SEQUENCE`,
+   `ALTER TABLE ... ADD/DROP/VALIDATE CONSTRAINT / RENAME`,
+   `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, `COMMENT ON COLUMN`) onto an
+   initially empty `Schema`
+4. infer implicit Hibernate sequence ownership (`<table>_seq` and `nextval()`
+   defaults) so table renames can also rename implicit sequences
+5. diff the replayed schema against the extracted JPA schema, allocate the next
+   version number(s) after the highest existing `V*` file, and write the new
+   migration file(s)
 
 ## Sequences
 
@@ -79,9 +102,14 @@ computes:
 - new tables (topologically sorted by foreign-key dependencies)
 - new columns (`add_column`, with a type-appropriate `up` expression when the
   column is `NOT NULL` and has no default)
-- altered columns (`alter_column` with casts/COALESCE backfills)
+- altered columns (`alter_column` with casts/COALESCE backfills, comparing
+  canonicalised PostgreSQL types so hand-written synonyms like `int4` /
+  `integer` or `character varying` / `varchar` do not cause spurious diffs)
 - new indexes/unique constraints
 - drops, only when the corresponding `allow_drop_*` option is enabled
+
+Table renames are detected from column overlap and redirected foreign keys;
+column renames are paired by column shape and position.
 
 Foreign keys to tables created later in the same migration are deferred into a
 `create_constraint` operation after all `create_table` operations. This handles
@@ -92,33 +120,12 @@ CHECK constraints on existing tables cannot use pgroll's `create_constraint`
 safely (it duplicates/backfills every covered column, which fails for primary
 keys), so they are emitted as isolated raw SQL with `NOT VALID`.
 
-## YAML writer
+## YAML reader and writer
 
-`yamlgen.py` is a small deterministic writer, not a generic YAML library. It
-uses the checkpoint-service style:
+`yamlgen.py` provides both a deterministic writer (matching the
+checkpoint-service style) and a dependency-free YAML 1.2 loader (`load_yaml`):
 
-- two-space indentation
-- block lists
-- `V{version:03d}__{slug}.yaml` names
-- block scalars for multi-line SQL
-- safe quoting for SQL literals such as `''` and `'{}'::jsonb`
-
-## Ledger and versioning
-
-The ledger holds:
-
-- the last generated schema snapshot
-- the last version and generated file list with content fingerprints
-- hashes of the source files
-
-It lives at the project root, outside `migrations/`, because pgroll reads every
-JSON/YAML file in that directory. On each run:
-
-1. scan existing migration files and reject duplicate version numbers
-2. load the ledger (if any)
-3. extract the current schema
-4. diff and allocate the next version(s)
-5. write files, then update the ledger atomically (temp file + `os.replace`)
-
-`adopt` snapshots the current entities without writing a migration, which is
-how an existing project with hand-written migrations is onboarded.
+- two-space indentation, block lists, block scalars for multi-line SQL, safe
+  quoting for SQL literals such as `''` and `'{}'::jsonb`
+- pure-Python parsing for block/flow collections, block scalars (`|`, `>`,
+  chomping indicators), quoted strings, comments and document markers

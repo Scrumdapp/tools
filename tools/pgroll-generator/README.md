@@ -21,8 +21,9 @@ migrations/
 
 pgroll migrations are declarative and safe, but writing them by hand means
 translating JPA entities into tables, columns, foreign keys, indexes and
-Hibernate's sequences every time. `pgroll-generator` automates that while
-keeping a committed ledger so later runs only emit the delta.
+Hibernate's sequences every time. `pgroll-generator` automates that by
+replaying your existing migration files to reconstruct the current schema and
+emitting only the delta — with no extra state or ledger file to maintain.
 
 It is deliberately dependency-free at runtime (Python standard library only)
 and works on Windows, macOS and Linux.
@@ -51,13 +52,13 @@ and works on Windows, macOS and Linux.
   - `GenerationType.UUID` → `uuid`
   - Hibernate 5 / Spring Boot 2 detection → single `hibernate_sequence`
   - sequence rename/alter/drop tracking
-- **Migration tracking**
-  - scans existing `V*` files and continues numbering
-  - committed ledger records the last generated schema, source hashes and
-    migration fingerprints
+- **Stateless migration replay**
+  - scans and replays existing `V*` YAML/JSON migration files directly — no
+    `.pgroll-generator.json` ledger or database connection required
+  - understands both generated and hand-written pgroll migrations (including
+    raw `sql` operations) and continues numbering automatically
   - refuses to silently drop tables/columns; `--allow-drops` opts in
   - `--check` for CI (exit 1 when a migration is pending)
-  - `adopt` for onboarding a project that already has pgroll migrations
 - **Configurable**
   - TOML config (`pgrollgen.toml`), `pyproject.toml`, JSON, or YAML
   - naming patterns, source roots, type mappings, sequence strategy, filename
@@ -117,7 +118,7 @@ The flake exposes `packages.default`, `packages.pgroll-generator`,
 cd my-spring-service
 pgrollgen init                 # writes pgrollgen.toml and migrations/
 # edit pgrollgen.toml if your entities live elsewhere
-pgrollgen generate             # writes V001__... and the ledger
+pgrollgen generate             # writes V001__... (or the next delta)
 pgrollgen status               # shows pending changes
 pgrollgen generate --check     # CI gate: exits 1 if a migration is pending
 ```
@@ -130,18 +131,11 @@ pgroll migrate migrations --postgres-url "$DATABASE_URL" --complete
 
 ### Onboarding an existing pgroll project
 
-If `migrations/` already contains migrations but there is no ledger,
-`generate` refuses to guess. Baseline first:
-
-```bash
-pgrollgen adopt
-pgrollgen generate
-```
-
-`adopt` records the current entity model at the latest existing version
-(`V005` → next generated file is `V006`) without writing a migration. This is
-the correct workflow for a project such as checkpoint-service that already has
-hand-written `V001`–`V005` migrations.
+If `migrations/` already contains hand-written or previously generated pgroll
+migrations, `pgrollgen generate` and `pgrollgen status` work out of the box:
+they replay the existing `V*` YAML/JSON files in version order to determine the
+current schema, compare it with your JPA entities, and emit only the delta
+starting at the next version number (`V005` → `V006`).
 
 ## What gets generated
 
@@ -217,48 +211,26 @@ tasks.register('pgrollCheck', Exec) {
 For Maven, use `exec-maven-plugin` with
 `python -m pgrollgen generate`, or run `pgrollgen generate --check` as a CI
 step. The recommended workflow is to generate migrations in development, commit
-the `migrations/` directory and the ledger, and run `--check` in CI so a
-schema-affecting entity change cannot be merged without its migration.
+the `migrations/` directory, and run `--check` in CI so a schema-affecting
+entity change cannot be merged without its migration.
 
 ## How tracking works
 
-pgroll records applied migrations in the database; it does not know which
-migration file corresponds to the current entities. `pgroll-generator` keeps a
-small committed ledger, by default `<project-root>/.pgroll-generator.json`:
+`pgroll-generator` does not keep a separate ledger file. The migration files in
+`migrations/` are the single source of truth:
 
-```json
-{
-  "tool": "pgroll-generator",
-  "formatVersion": 1,
-  "lastVersion": 2,
-  "migrations": [
-    {
-      "version": 1,
-      "file": "V001__init.yaml",
-      "fingerprint": "sha256:..."
-    }
-  ],
-  "source": {
-    "src/main/kotlin/.../CheckpointSession.kt": "sha256:..."
-  },
-  "schema": {
-    "tables": { "...": "..." },
-    "sequences": { "...": "..." }
-  }
-}
-```
-
-- The ledger is **outside** `migrations/` on purpose: pgroll reads every
-  JSON/YAML file in the migration directory, so a ledger placed there would be
-  treated as a migration and fail to parse.
-- A run computes the current entity schema, diffs it against `schema`, numbers
-  the next file from the highest existing `V*` version (and the ledger), writes
-  the file(s), then records fingerprints.
+- Each run scans existing `V*` YAML/JSON files in version order and replays
+  every pgroll operation (`create_table`, `add_column`, `alter_column`,
+  `rename_table`, `rename_column`, `drop_column`, `drop_table`,
+  `create_index`, `drop_index`, `create_constraint`, `drop_constraint`, and
+  `sql` statements for sequences, constraints, tables and indexes) to
+  reconstruct the current schema.
+- The reconstructed schema is diffed against the schema extracted from your
+  current JPA entities, and any new migration file(s) are numbered after the
+  highest existing `V*` version.
 - Re-running on an unchanged project writes nothing.
-- If a generated migration was edited by hand, `status` warns using the stored
-  fingerprint.
-- `adopt` replaces the ledger snapshot with the current entities and records
-  existing migration files.
+- Hand-edited or hand-written pgroll migrations are naturally picked up on the
+  next run without any extra sync step.
 
 ## Spring / Hibernate sequences
 
@@ -323,7 +295,6 @@ exclude = ["build/**", "target/**", "test/**"]
 [migrations]
 directory = "migrations"
 filename = "V{version:03d}__{name}.yaml"
-ledger = ".pgroll-generator.json"
 allow_drop_table = false
 allow_drop_column = false
 allow_drop_sequence = false
@@ -368,9 +339,8 @@ Useful CLI options:
 
 ```text
 pgrollgen generate [--check] [--dry-run] [--name NAME]
-                   [--adopt-existing] [--allow-drops] [--json]
+                   [--allow-drops] [--json]
 pgrollgen status [--json]
-pgrollgen adopt [--force]
 pgrollgen init [--force]
 pgrollgen models
 ```
@@ -395,8 +365,8 @@ By default the generator is additive:
 - drops require `allow_drop_table`, `allow_drop_column` or
   `allow_drop_sequence` (or `generate --allow-drops`)
 - removing unique/foreign-key constraints is refused; write a manual migration
-- table and column renames are detected from the entity name / field name and
-  emitted as `rename_table` / `rename_column`
+- table and column renames are detected structurally from the replayed
+  migrations and emitted as `rename_table` / `rename_column`
 - `@Check` constraints added to existing tables use raw SQL with `NOT VALID`
   (new rows are checked; run `VALIDATE CONSTRAINT` when appropriate)
 
@@ -429,11 +399,11 @@ pgrollgen/
 ├── extract.py      JPA → schema model
 ├── types.py        Java/Kotlin → PostgreSQL types
 ├── naming.py       Spring / Hibernate naming and patterns
-├── model.py        schema model and ledger serialisation
+├── model.py        schema model dataclasses
+├── replay.py       existing migration replayer (YAML/JSON + SQL → schema model)
 ├── diff.py         schema diff → pgroll operations
 ├── migrations.py   migration file discovery/numbering
-├── ledger.py       local ledger
-├── yamlgen.py      deterministic pgroll YAML writer
+├── yamlgen.py      deterministic pgroll YAML writer & pure-Python YAML parser
 └── generate.py     orchestration
 ```
 

@@ -16,7 +16,6 @@ IGNORE = shutil.ignore_patterns(
     "__pycache__",
     "*.pyc",
     "migrations",
-    ".pgroll-generator.json",
     ".git",
 )
 
@@ -52,9 +51,9 @@ def run_cli(cwd: Path, *args: str, timeout: int = 90) -> subprocess.CompletedPro
 
 
 def read_yaml(path: Path) -> dict:
-    import yaml
+    from pgrollgen.yamlgen import load_yaml
 
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    return load_yaml(path.read_text(encoding="utf-8"))
 
 
 def migration_files(root: Path) -> list[Path]:
@@ -66,8 +65,3 @@ def migration_files(root: Path) -> list[Path]:
         for path in migrations.iterdir()
         if path.suffix.lower() in {".yaml", ".yml", ".json"}
     )
-
-
-def ledger_data(root: Path) -> dict:
-    path = root / ".pgroll-generator.json"
-    return json.loads(path.read_text(encoding="utf-8"))
