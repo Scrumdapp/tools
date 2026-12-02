@@ -11,6 +11,9 @@
     #
     # The tool must then also be listed in `toolInputs` below, otherwise its
     # package and runnable app are not exposed by this flake.
+    pgroll-generator.url = "path:./tools/pgroll-generator";
+    pgroll-generator.inputs.nixpkgs.follows = "nixpkgs";
+    pgroll-generator.inputs.flake-utils.follows = "flake-utils";
   };
 
   outputs = { self, nixpkgs, flake-utils, ... }@inputs:
@@ -22,12 +25,37 @@
         # Add new tools here as well as to `inputs` above.
         toolInputs = {
           # jsonfmt = inputs.jsonfmt;
+          pgroll-generator = inputs.pgroll-generator;
         };
 
         # The packaged (buildable) version of each tool.
         packages = builtins.mapAttrs
           (_: tool: tool.packages.${system}.default)
           toolInputs;
+
+        # Forward each tool's test check so `nix flake check` runs the unit
+        # suites, not just the package builds.
+        toolChecks = builtins.mapAttrs
+          (_: tool: tool.checks.${system}.default)
+          toolInputs;
+
+        # Keep generated state out of any source copy used by this flake.
+        source = nixpkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            let
+              name = baseNameOf (toString path);
+            in
+            !(builtins.elem name [
+              ".venv"
+              "venv"
+              ".coverage"
+              "htmlcov"
+              "__pycache__"
+              "result"
+            ])
+            && !(nixpkgs.lib.hasPrefix "result-" name);
+        };
 
         # The packaged (runnable) version of each tool.
         # Uses the tool's own `apps.<system>.default` when it defines one and
@@ -45,8 +73,8 @@
       {
         inherit packages apps;
 
-        # `nix flake check` builds every registered tool.
-        checks = packages;
+        # `nix flake check` builds every registered tool's tests.
+        checks = toolChecks;
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [ git nix ];
