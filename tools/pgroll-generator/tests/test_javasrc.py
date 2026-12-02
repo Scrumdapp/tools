@@ -181,6 +181,99 @@ class KotlinParserTests(unittest.TestCase):
         )
 
 
+class RegressionParserTests(unittest.TestCase):
+    def test_companion_object_is_skipped_without_leaking_fields(self):
+        text = """
+        @Entity
+        class User(
+            @Id val id: Long = 0
+        ) {
+            companion object {
+                const val TABLE = "users"
+                val leaked: String = "no"
+            }
+            var after: Int = 0
+        }
+        """
+        entity = SourceParser(text, kotlin=True).parse_kotlin()[0]
+        self.assertEqual([field.name for field in entity.fields], ["id", "after"])
+        self.assertEqual(entity.inner, [])
+
+    def test_kotlin_less_than_operator_does_not_swallow_following_property(self):
+        text = """
+        class Example {
+            val a = 1 < 2
+            val b = 3
+        }
+        """
+        entity = SourceParser(text, kotlin=True).parse_kotlin()[0]
+        self.assertEqual([field.name for field in entity.fields], ["a", "b"])
+
+    def test_generic_supertypes_and_protected_constructor(self):
+        text = """
+        class User protected constructor(
+            @field:[Id Column(name = "user_id")] val id: Long = 0
+        ) : Base<User>, Other()
+        """
+        entity = SourceParser(text, kotlin=True).parse_kotlin()[0]
+        self.assertEqual(entity.supertypes, ["Base", "Other"])
+        self.assertEqual(entity.fields[0].annotations[0].simple_name, "Id")
+        self.assertEqual(entity.fields[0].annotations[0].use_site, "field")
+        self.assertEqual(entity.fields[0].annotations[1].get("name"), "user_id")
+
+    def test_vararg_attribute_overrides(self):
+        text = """
+        @AttributeOverrides(
+            AttributeOverride(name = "a", column = @Column(name = "A")),
+            AttributeOverride(name = "b", column = @Column(name = "B"))
+        )
+        class X {}
+        """
+        annotation = SourceParser(text, kotlin=False).parse_java()[0].annotations[0]
+        overrides = annotation.get("value")
+        self.assertEqual([item.get("name") for item in overrides], ["a", "b"])
+
+    def test_record_components_non_sealed_and_multi_declarators(self):
+        text = """
+        public sealed class Outer permits Child {
+            record Point(int x, @Column(name = "y") int y) {}
+            private int a = 1, b = 2;
+            non-sealed class Child extends Outer {}
+        }
+        """
+        outer = SourceParser(text, kotlin=False).parse_java()[0]
+        self.assertEqual([field.name for field in outer.fields], ["a", "b"])
+        point = next(item for item in outer.inner if item.name == "Point")
+        self.assertEqual([field.name for field in point.fields], ["x", "y"])
+        self.assertEqual(point.fields[1].annotations[0].get("name"), "y")
+        self.assertIn("non-sealed", outer.inner[1].modifiers)
+
+    def test_string_concat_array_of_and_unicode_escapes(self):
+        text = '''
+        @Foo(value = "a" + "b", names = arrayOf<String>("x", "y"), u = "\\u0041")
+        class X {}
+        '''
+        annotation = SourceParser(text, kotlin=False).parse_java()[0].annotations[0]
+        self.assertEqual(annotation.get("value"), "ab")
+        self.assertEqual(annotation.get("names"), ["x", "y"])
+        self.assertEqual(annotation.get("u"), "A")
+
+    def test_package_and_outer_qualified_names(self):
+        text = """
+        package com.example;
+        class Outer {
+            class Inner {}
+        }
+        """
+        outer = SourceParser(text, kotlin=False).parse_java()[0]
+        self.assertEqual(outer.qualified_name, "com.example.Outer")
+        self.assertEqual(outer.inner[0].qualified_name, "com.example.Outer.Inner")
+
+    def test_truncated_kotlin_constructor_does_not_loop_forever(self):
+        entity = SourceParser("class X(val a: Int", kotlin=True).parse_kotlin()
+        self.assertEqual(len(entity), 1)
+
+
 class RenderTests(unittest.TestCase):
     def test_render_generics_and_arrays(self):
         tokens = tokenize("List < String > value ;", kotlin=False)

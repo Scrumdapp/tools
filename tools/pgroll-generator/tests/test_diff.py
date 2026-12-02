@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from pgrollgen.config import Config, load_config
 from pgrollgen.diff import diff_schemas, sql_ident
 from pgrollgen.errors import GenerationError
 from pgrollgen.extract import extract_schema
-from pgrollgen.model import Column, Constraint, Reference, Schema, Sequence, Table
+from pgrollgen.model import Column, Constraint, Index, Reference, Schema, Sequence, Table
 
 from .helpers import FIXTURES
 
@@ -218,6 +219,405 @@ class IncrementalDiffTests(unittest.TestCase):
         ]
         with self.assertRaises(GenerationError):
             diff_schemas(self.schema, schema, self.config)
+
+
+class RegressionDiffTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.config = Config(root=Path("."))
+
+    def _schema(self, tables: dict[str, Table] | None = None, sequences=None) -> Schema:
+        return Schema(tables=tables or {}, sequences=sequences or {})
+
+    def _table(self, name: str, columns: list[Column], entity: str = "") -> Table:
+        return Table(entity=entity, name=name, columns=columns)
+
+    def test_unique_constraint_expressions_quote_reserved_columns(self):
+        old = self._schema(
+            {
+                "group": self._table(
+                    "group",
+                    [Column(name="order", sql_type="bigint", primary_key=True)],
+                )
+            }
+        )
+        new = copy.deepcopy(old)
+        new.tables["group"].constraints.append(
+            Constraint(name="uk_group_order", type="unique", columns=["order"])
+        )
+        result = diff_schemas(old, new, self.config)
+        operation = result.schema_operations[0]["create_constraint"]
+        self.assertEqual(operation["up"], {"order": '"order"'})
+        self.assertEqual(operation["down"], {"order": '"order"'})
+
+    def test_deferred_foreign_key_expressions_quote_reserved_columns(self):
+        old = self._schema({})
+        table = Table(
+            entity="A",
+            name="a",
+            columns=[
+                Column(name="id", sql_type="bigint", primary_key=True),
+                Column(
+                    name="order",
+                    sql_type="bigint",
+                    references=Reference(table="a", column="id", name="fk_a_order"),
+                ),
+            ],
+            constraints=[Constraint(name="pk_a", type="primary_key", columns=["id"])],
+        )
+        new = self._schema({"a": table})
+        result = diff_schemas(old, new, self.config)
+        deferred = [
+            op["create_constraint"]
+            for op in result.schema_operations
+            if "create_constraint" in op
+        ][0]
+        self.assertEqual(deferred["up"], {"order": '"order"'})
+
+    def test_check_expression_edit_drops_before_adding(self):
+        old = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [Column(name="id", sql_type="bigint", primary_key=True)],
+                )
+            }
+        )
+        old.tables["t"].constraints = [
+            Constraint(name="ck_t", type="check", columns=[], check="id > 0")
+        ]
+        new = copy.deepcopy(old)
+        new.tables["t"].constraints[0].check = "id > 10"
+        result = diff_schemas(old, new, self.config)
+        self.assertTrue(result.sql_up[0].startswith("ALTER TABLE t DROP CONSTRAINT"))
+        self.assertIn("CHECK (id > 10)", result.sql_up[1])
+        self.assertTrue(result.sql_down[0].startswith("ALTER TABLE t DROP CONSTRAINT"))
+        self.assertIn("CHECK (id > 0)", result.sql_down[1])
+
+    def test_alter_expressions_quote_reserved_and_mixed_case_columns(self):
+        old = self._schema(
+            {
+                "user": self._table(
+                    "user",
+                    [Column(name="limit", sql_type="integer", nullable=True)],
+                )
+            }
+        )
+        new = copy.deepcopy(old)
+        column = new.tables["user"].column("limit")
+        column.sql_type = "bigint"
+        column.nullable = False
+        column.default = "'0'"
+        result = diff_schemas(old, new, self.config)
+        operation = result.schema_operations[0]["alter_column"]
+        self.assertEqual(operation["up"], 'COALESCE(CAST("limit" AS bigint), \'0\')')
+
+    def test_changing_an_existing_foreign_key_is_actionable(self):
+        old = self._schema(
+            {
+                "parents": self._table(
+                    "parents", [Column(name="id", sql_type="bigint", primary_key=True)]
+                ),
+                "children": self._table(
+                    "children",
+                    [
+                        Column(name="id", sql_type="bigint", primary_key=True),
+                        Column(
+                            name="parent_id",
+                            sql_type="bigint",
+                            nullable=True,
+                            references=Reference(
+                                name="fk_children_parent",
+                                table="parents",
+                                column="id",
+                                on_delete="CASCADE",
+                            ),
+                        ),
+                    ],
+                ),
+            }
+        )
+        new = copy.deepcopy(old)
+        new.tables["children"].column("parent_id").references.on_delete = "RESTRICT"
+        with self.assertRaises(GenerationError) as context:
+            diff_schemas(old, new, self.config)
+        self.assertIn("drop_constraint", str(context.exception))
+
+    def test_nullable_relaxation_uses_coalesce_down_and_tightening_prefers_default(self):
+        old = self._schema(
+            {
+                "t": self._table(
+                    "t", [Column(name="v", sql_type="varchar(10)", nullable=False)]
+                )
+            }
+        )
+        relaxed = copy.deepcopy(old)
+        relaxed.tables["t"].column("v").nullable = True
+        result = diff_schemas(old, relaxed, self.config)
+        self.assertEqual(
+            result.schema_operations[0]["alter_column"]["down"],
+            "COALESCE(v, '')",
+        )
+
+        tightened = copy.deepcopy(old)
+        tightened.tables["t"].column("v").nullable = False
+        tightened.tables["t"].column("v").default = "'new'"
+        # Start from a nullable column to exercise tightening.
+        nullable = copy.deepcopy(old)
+        nullable.tables["t"].column("v").nullable = True
+        result = diff_schemas(nullable, tightened, self.config)
+        self.assertEqual(
+            result.schema_operations[0]["alter_column"]["up"],
+            "COALESCE(v, 'new')",
+        )
+
+    def test_dropping_not_null_unmapped_column_requires_down_value(self):
+        old = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [
+                        Column(name="id", sql_type="bigint", primary_key=True),
+                        Column(name="blob", sql_type="oid", nullable=False),
+                    ],
+                )
+            }
+        )
+        new = self._schema(
+            {"t": self._table("t", [Column(name="id", sql_type="bigint", primary_key=True)])}
+        )
+        config = copy.deepcopy(self.config)
+        config.migrations.allow_drop_column = True
+        with self.assertRaises(GenerationError) as context:
+            diff_schemas(old, new, config)
+        self.assertIn("drop_column_down", str(context.exception))
+
+    def test_configured_down_value_normalizes_type_keys(self):
+        old = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [
+                        Column(name="id", sql_type="bigint", primary_key=True),
+                        Column(name="amount", sql_type="decimal(19,4)", nullable=False),
+                    ],
+                )
+            }
+        )
+        new = self._schema(
+            {"t": self._table("t", [Column(name="id", sql_type="bigint", primary_key=True)])}
+        )
+        config = copy.deepcopy(self.config)
+        config.migrations.allow_drop_column = True
+        config.migrations.drop_column_down = {"numeric": "0"}
+        result = diff_schemas(old, new, config)
+        self.assertEqual(result.schema_operations[0]["drop_column"]["down"], "0")
+
+    def test_drop_table_order_is_reverse_fk_and_after_drop_column(self):
+        old = self._schema(
+            {
+                "targets": self._table(
+                    "targets", [Column(name="id", sql_type="bigint", primary_key=True)]
+                ),
+                "users": self._table(
+                    "users",
+                    [
+                        Column(name="id", sql_type="bigint", primary_key=True),
+                        Column(
+                            name="target_id",
+                            sql_type="bigint",
+                            nullable=True,
+                            references=Reference(
+                                table="targets", column="id", name="fk_users_target"
+                            ),
+                        ),
+                    ],
+                ),
+            }
+        )
+        new = self._schema(
+            {"users": self._table("users", [Column(name="id", sql_type="bigint", primary_key=True)])}
+        )
+        config = copy.deepcopy(self.config)
+        config.migrations.allow_drop_table = True
+        config.migrations.allow_drop_column = True
+        result = diff_schemas(old, new, config)
+        kinds = [next(iter(op)) for op in result.schema_operations]
+        self.assertEqual(kinds, ["drop_column", "drop_table"])
+
+    def test_unrelated_drop_and_add_is_not_turned_into_a_rename(self):
+        old = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [
+                        Column(name="id", sql_type="bigint", primary_key=True),
+                        Column(name="legacy", sql_type="varchar(10)", nullable=True),
+                    ],
+                )
+            }
+        )
+        new = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [
+                        Column(name="id", sql_type="bigint", primary_key=True),
+                        Column(name="fresh", sql_type="integer", nullable=False),
+                    ],
+                )
+            }
+        )
+        config = copy.deepcopy(self.config)
+        config.migrations.allow_drop_column = False
+        config.migrations.allow_renames = True
+        with self.assertRaises(GenerationError) as context:
+            diff_schemas(old, new, config)
+        self.assertIn("allow_drop_column", str(context.exception))
+
+    def test_rename_plus_change_in_one_migration_is_rejected(self):
+        old = self._schema(
+            {"old_t": self._table("old_t", [Column(name="id", sql_type="bigint")], entity="Thing")}
+        )
+        new = self._schema(
+            {
+                "new_t": self._table(
+                    "new_t",
+                    [
+                        Column(name="id", sql_type="bigint"),
+                        Column(name="extra", sql_type="text", nullable=True),
+                    ],
+                    entity="Thing",
+                )
+            }
+        )
+        with self.assertRaises(GenerationError) as context:
+            diff_schemas(old, new, self.config)
+        self.assertIn("same migration", str(context.exception))
+
+    def test_sequence_rename_preserves_option_changes(self):
+        old = self._schema(
+            {"users": self._table("users", [Column(name="id", sql_type="bigint")], entity="User")},
+            {
+                "users_seq": Sequence(
+                    name="users_seq", allocation_size=50, initial_value=1,
+                    table="users", column="id", explicit=False,
+                )
+            },
+        )
+        new = self._schema(
+            {"members": self._table("members", [Column(name="id", sql_type="bigint")], entity="User")},
+            {
+                "members_seq": Sequence(
+                    name="members_seq", allocation_size=100, initial_value=5,
+                    table="members", column="id", explicit=False,
+                )
+            },
+        )
+        result = diff_schemas(old, new, self.config)
+        up = "\n".join(result.sql_up)
+        self.assertIn('ALTER SEQUENCE users_seq RENAME TO members_seq;', up)
+        self.assertIn('ALTER SEQUENCE members_seq INCREMENT BY 100;', up)
+        self.assertIn('ALTER SEQUENCE members_seq RESTART WITH 5;', up)
+
+    def test_index_change_with_dropped_column_and_method_predicate(self):
+        old = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [Column(name="id", sql_type="bigint"), Column(name="legacy", sql_type="text", nullable=True)],
+                )
+            }
+        )
+        old.tables["t"].indexes = [Index(name="idx_t", columns=["legacy"])]
+        new = self._schema(
+            {
+                "t": self._table(
+                    "t",
+                    [
+                        Column(name="id", sql_type="bigint"),
+                        Column(name="other", sql_type="integer", nullable=False),
+                    ],
+                )
+            }
+        )
+        new.tables["t"].indexes = [
+            Index(name="idx_t", columns=["other"], method="hash", predicate="other <> ''")
+        ]
+        config = copy.deepcopy(self.config)
+        config.migrations.allow_drop_column = True
+        result = diff_schemas(old, new, config)
+        kinds = [next(iter(op)) for op in result.schema_operations]
+        self.assertIn("drop_index", kinds)
+        self.assertIn("create_index", kinds)
+
+
+class WritePlanTests(unittest.TestCase):
+    def test_write_plan_prechecks_all_targets_before_writing(self):
+        from pgrollgen.generate import GenerationPlan, PlannedFile, write_plan
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "migrations").mkdir()
+            config = Config(root=root)
+            (root / "migrations" / "V002__second.yaml").write_text("existing\n")
+            plan = GenerationPlan(
+                files=[
+                    PlannedFile(1, "V001__first.yaml", "V001__first", "first\n", "schema"),
+                    PlannedFile(2, "V002__second.yaml", "V002__second", "second\n", "schema"),
+                ]
+            )
+            with self.assertRaises(GenerationError):
+                write_plan(config, plan)
+            self.assertFalse((root / "migrations" / "V001__first.yaml").exists())
+
+    def test_new_table_default_sequence_is_created_first(self):
+        from unittest.mock import patch
+        from pgrollgen.extract import ExtractionResult
+        from pgrollgen.generate import build_plan
+        from pgrollgen.replay import ReplayResult
+
+        schema = Schema(
+            tables={
+                "t": Table(
+                    entity="T",
+                    name="t",
+                    columns=[
+                        Column(
+                            name="id",
+                            sql_type="bigint",
+                            primary_key=True,
+                            default="nextval('t_seq')",
+                        )
+                    ],
+                    constraints=[Constraint(name="pk_t", type="primary_key", columns=["id"])],
+                )
+            },
+            sequences={
+                "t_seq": Sequence(
+                    name="t_seq", allocation_size=50, initial_value=1,
+                    table="t", column="id", explicit=False,
+                )
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src/main/java").mkdir(parents=True)
+            config = Config(root=root)
+            with patch(
+                "pgrollgen.generate.scan_migrations", return_value=([], [])
+            ), patch(
+                "pgrollgen.generate.replay_migrations",
+                return_value=ReplayResult(Schema(), []),
+            ), patch(
+                "pgrollgen.generate.extract_schema",
+                return_value=ExtractionResult(schema, []),
+            ):
+                plan = build_plan(config)
+        kinds = [item.kind for item in plan.files]
+        self.assertEqual(kinds, ["sql", "schema"])
+        self.assertIn("CREATE SEQUENCE", plan.files[0].content)
+
 
 
 class CycleTests(unittest.TestCase):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -19,6 +20,17 @@ IGNORE = shutil.ignore_patterns(
     ".git",
 )
 
+_TEMP_DIRS: list[Path] = []
+
+
+def _cleanup_temp_dirs() -> None:
+    for directory in _TEMP_DIRS:
+        shutil.rmtree(directory, ignore_errors=True)
+    _TEMP_DIRS.clear()
+
+
+atexit.register(_cleanup_temp_dirs)
+
 
 def copy_fixture(name: str, *, keep_generated: bool = False) -> Path:
     source = FIXTURES / name
@@ -27,6 +39,7 @@ def copy_fixture(name: str, *, keep_generated: bool = False) -> Path:
     if not source.exists():
         raise FileNotFoundError(source)
     target = Path(tempfile.mkdtemp(prefix=f"pgrollgen-{name}-"))
+    _TEMP_DIRS.append(target)
     shutil.copytree(
         source,
         target,

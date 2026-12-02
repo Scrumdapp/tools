@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from pgrollgen.config import load_config
+from pgrollgen.config import Config, load_config
 from pgrollgen.extract import extract_schema
 
 from .helpers import FIXTURES
@@ -178,6 +178,149 @@ class IdentityExtractionTests(unittest.TestCase):
         self.assertEqual(uuid_item.column("id").sql_type, "uuid")
         self.assertIsNone(uuid_item.column("id").sequence)
         self.assertIsNone(uuid_item.column("id").identity)
+
+
+class RegressionExtractionTests(unittest.TestCase):
+    def _extractor(self, sources: list[str], *, kotlin: bool = False):
+        from pgrollgen.javasrc import SourceParser
+        from pgrollgen.extract import JpaExtractor
+
+        types = []
+        for source in sources:
+            types.extend(SourceParser(source, kotlin=kotlin).parse_java() if not kotlin
+                         else SourceParser(source, kotlin=True).parse_kotlin())
+        config = Config(root=Path("."))
+        return JpaExtractor(config, types)
+
+    def test_dto_does_not_overwrite_entity_with_same_simple_name(self):
+        extractor = self._extractor(
+            [
+                "package dto; class User { String dtoOnly; }",
+                """
+                package domain;
+                @Entity
+                class User { @Id Long id; }
+                """,
+            ]
+        )
+        schema = extractor.extract().schema
+        self.assertEqual(set(schema.tables), {"user"})
+        self.assertIsNotNone(schema.tables["user"].column("id"))
+        self.assertIsNone(schema.tables["user"].column("dto_only"))
+
+    def test_nested_classes_are_indexed_by_qualified_name(self):
+        extractor = self._extractor(
+            [
+                "package a; class Outer { class Inner {} }",
+                "package b; class Outer { class Inner {} }",
+            ]
+        )
+        self.assertIn("a.Outer.Inner", extractor.type_index)
+        self.assertIn("b.Outer.Inner", extractor.type_index)
+
+    def test_enumerated_external_enum_maps_without_source(self):
+        extractor = self._extractor(
+            [
+                """
+                package example;
+                @Entity
+                class Ticket {
+                    @Id Long id;
+                    @Enumerated(EnumType.STRING) DayOfWeek day;
+                }
+                """
+            ]
+        )
+        schema = extractor.extract().schema
+        self.assertEqual(schema.tables["ticket"].column("day").sql_type, "varchar(255)")
+
+    def test_overridden_fields_are_deduplicated_and_super_getter_is_used(self):
+        extractor = self._extractor(
+            [
+                """
+                @MappedSuperclass
+                class Base {
+                    @Column(name = "display", nullable = false)
+                    public String getName() { return null; }
+                    @Column(name = "wrong")
+                    public String getName(String ignored) { return ignored; }
+                }
+                @Entity
+                class Child extends Base {
+                    @Id Long id;
+                    String name;
+                }
+                """
+            ]
+        )
+        schema = extractor.extract().schema
+        table = schema.tables["child"]
+        self.assertEqual([c.name for c in table.columns], ["id", "display"])
+        self.assertFalse(table.column("display").nullable)
+
+    def test_embedded_nullability_and_attribute_override_propagate(self):
+        extractor = self._extractor(
+            [
+                """
+                @Embeddable
+                data class Inner(val city: String)
+                @Embeddable
+                data class Outer(@Embedded val inner: Inner)
+                @Entity
+                data class E(
+                    @Id val id: Long,
+                    @Embedded
+                    @AttributeOverride(name = "inner.city", column = Column(name = "city_name"))
+                    val outer: Outer
+                )
+                """
+            ],
+            kotlin=True,
+        )
+        schema = extractor.extract().schema
+        column = schema.tables["e"].column("city_name")
+        self.assertIsNotNone(column)
+        self.assertFalse(column.nullable)
+
+    def test_auto_uuid_and_zero_initial_value(self):
+        extractor = self._extractor(
+            [
+                """
+                @Entity
+                class U {
+                    @Id @GeneratedValue private UUID id;
+                }
+                @Entity
+                class S {
+                    @Id
+                    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "g")
+                    @SequenceGenerator(name = "g", sequenceName = "s_seq", initialValue = 0, allocationSize = 1)
+                    private Long id;
+                }
+                """
+            ]
+        )
+        schema = extractor.extract().schema
+        self.assertEqual(schema.tables["u"].column("id").sql_type, "uuid")
+        self.assertIsNone(schema.tables["u"].column("id").sequence)
+        self.assertEqual(schema.sequences["s_seq"].initial_value, 0)
+
+    def test_unresolved_composite_index_is_skipped_with_warning(self):
+        extractor = self._extractor(
+            [
+                """
+                @Entity
+                @Table(indexes = @Index(name = "idx_x", columnList = "real, missing"))
+                class X {
+                    @Id Long id;
+                    String real;
+                }
+                """
+            ]
+        )
+        result = extractor.extract()
+        self.assertEqual(result.schema.tables["x"].indexes, [])
+        self.assertTrue(any("partial index" in warning for warning in result.warnings))
 
 
 class IgnoreConfigTests(unittest.TestCase):

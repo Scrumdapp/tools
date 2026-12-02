@@ -12,7 +12,7 @@ import json
 import os
 import re
 import tomllib
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass, field as dc_field, fields as dc_fields
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +112,6 @@ class MigrationsConfig:
     allow_drop_column: bool = False
     allow_drop_sequence: bool = False
     allow_drop_index: bool = True
-    allow_constraint_changes: bool = False
     allow_renames: bool = True
     add_column_up: dict[str, str] = dc_field(default_factory=dict)
     drop_column_down: dict[str, str] = dc_field(default_factory=dict)
@@ -259,7 +258,6 @@ class Config:
                 "allow_drop_column": self.migrations.allow_drop_column,
                 "allow_drop_sequence": self.migrations.allow_drop_sequence,
                 "allow_drop_index": self.migrations.allow_drop_index,
-                "allow_constraint_changes": self.migrations.allow_constraint_changes,
                 "allow_renames": self.migrations.allow_renames,
                 "add_column_up": dict(self.migrations.add_column_up),
                 "drop_column_down": dict(self.migrations.drop_column_down),
@@ -327,7 +325,12 @@ def find_config(explicit: str | os.PathLike[str] | None = None, root: str | Path
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"invalid TOML in {pyproject}: {exc}") from exc
-        if isinstance(data.get("tool"), dict) and "pgrollgen" in data["tool"]:
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"cannot read {pyproject}: {exc}") from exc
+        tool = data.get("tool")
+        if tool is not None and not isinstance(tool, dict):
+            raise ConfigError(f"[tool] in {pyproject} must be a table")
+        if isinstance(tool, dict) and "pgrollgen" in tool:
             return pyproject
     return None
 
@@ -353,14 +356,22 @@ def load_config(
 
 def _read_config_file(path: Path) -> dict[str, Any]:
     suffix = path.suffix.lower()
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read configuration {path}: {exc}") from exc
     if suffix == ".toml":
         try:
             data = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
         if path.name == "pyproject.toml":
-            data = data.get("tool", {}).get("pgrollgen", {})
+            tool = data.get("tool", {})
+            if not isinstance(tool, dict):
+                raise ConfigError(f"[tool] in {path} must be a table")
+            data = tool.get("pgrollgen", {})
+            if not isinstance(data, dict):
+                raise ConfigError(f"[tool.pgrollgen] in {path} must be a table")
         return data
     if suffix == ".json":
         try:
@@ -406,11 +417,14 @@ def _config_from_dict(data: dict[str, Any], root: Path, path: Path) -> Config:
     types = _section(data, "types", path)
 
     config = Config(root=root, config_path=path)
-    _merge_dataclass(config.source, source, "source")
-    _merge_dataclass(config.migrations, migrations, "migrations")
-    _merge_dataclass(config.naming, naming, "naming")
-    _merge_dataclass(config.sequences, sequences, "sequences")
-    _merge_dataclass(config.types, types, "types")
+    explicit: set[str] = set()
+    _merge_dataclass(config.source, source, "source", explicit)
+    _merge_dataclass(config.migrations, migrations, "migrations", explicit)
+    _merge_dataclass(config.naming, naming, "naming", explicit)
+    _merge_dataclass(config.sequences, sequences, "sequences", explicit)
+    _merge_dataclass(config.types, types, "types", explicit)
+    # Used by `_apply_detection` to avoid overriding values the user set.
+    config._explicit_fields = explicit  # type: ignore[attr-defined]
     config.ignore_entities = _string_list(
         data.get("ignore_entities", []), "ignore_entities"
     )
@@ -429,17 +443,26 @@ def _section(data: dict[str, Any], name: str, path: Path) -> dict[str, Any]:
     return value
 
 
-def _merge_dataclass(instance: Any, values: dict[str, Any], section: str) -> None:
+def _merge_dataclass(
+    instance: Any, values: dict[str, Any], section: str, explicit: set[str]
+) -> None:
+    field_names = {field.name for field in dc_fields(instance)}
     for key, value in values.items():
         field_name = key.replace("-", "_")
-        if not hasattr(instance, field_name):
+        if field_name not in field_names:
             raise ConfigError(f"unknown option {section}.{key}")
+        explicit.add(f"{section}.{field_name}")
         current = getattr(instance, field_name)
         if isinstance(current, dict):
             if not isinstance(value, dict):
                 raise ConfigError(f"{section}.{key} must be a table/mapping")
             merged = dict(current)
-            merged.update({str(k): str(v) for k, v in value.items()})
+            for map_key, map_value in value.items():
+                if not isinstance(map_value, str):
+                    raise ConfigError(
+                        f"{section}.{key}.{map_key} must be a string"
+                    )
+                merged[str(map_key)] = map_value
             setattr(instance, field_name, merged)
             continue
         if isinstance(current, list):
@@ -476,34 +499,50 @@ def _string_list(value: Any, name: str) -> list[str]:
 def _apply_detection(config: Config) -> None:
     """Use the project build files to fill in sensible defaults."""
 
+    explicit = getattr(config, "_explicit_fields", set())
     # Only use src/main/kotlin when it actually exists; otherwise a Java-only
-    # project would warn about a nonexistent root.
-    existing = [root for root in config.source.roots if (config.root / root).exists()]
-    if existing:
-        config.source.roots = existing
-    elif set(config.source.roots) == set(DEFAULT_SOURCE_ROOTS):
-        # The fallback is only for the built-in defaults.  An explicitly
-        # configured root (for example a typo in a monorepo path) must not be
-        # silently replaced by a different directory.
-        fallback = "src/main/java"
-        if (config.root / "src/main/kotlin").exists():
-            fallback = "src/main/kotlin"
-        config.source.roots = [fallback]
+    # project would warn about a nonexistent root.  An explicitly configured
+    # source.roots list is never narrowed, though: a missing entry is an error
+    # rather than a silent replacement/drop.
+    if "source.roots" in explicit:
+        missing = [
+            root for root in config.source.roots if not (config.root / root).exists()
+        ]
+        if missing and len(missing) == len(config.source.roots):
+            configured = ", ".join(config.source.roots)
+            location = config.config_path or "the configuration"
+            raise ConfigError(
+                f"none of the configured source.roots exist under {config.root}: "
+                f"{configured}. Fix source.roots in {location}."
+            )
     else:
-        configured = ", ".join(config.source.roots)
-        location = config.config_path or "the configuration"
-        raise ConfigError(
-            f"none of the configured source.roots exist under {config.root}: "
-            f"{configured}. Fix source.roots in {location}."
-        )
+        existing = [
+            root for root in config.source.roots if (config.root / root).exists()
+        ]
+        if existing:
+            config.source.roots = existing
+        else:
+            fallback = "src/main/java"
+            if (config.root / "src/main/kotlin").exists():
+                fallback = "src/main/kotlin"
+            config.source.roots = [fallback]
 
-    if config.sequences.hibernate_major == 6:
+    detected: int | None = None
+    if (
+        "sequences.hibernate_major" not in explicit
+        and config.sequences.hibernate_major == 6
+    ):
         detected = _detect_hibernate_major(config.root)
         if detected:
             config.sequences.hibernate_major = detected
-            if detected < 6 and config.sequences.mode == "per-entity":
-                # Hibernate 5 / Spring Boot 2 use one shared sequence by default.
-                config.sequences.mode = "single"
+    if (
+        detected is not None
+        and detected < 6
+        and "sequences.mode" not in explicit
+        and config.sequences.mode == "per-entity"
+    ):
+        # Hibernate 5 / Spring Boot 2 use one shared sequence by default.
+        config.sequences.mode = "single"
 
 
 def _detect_hibernate_major(root: Path) -> int | None:
@@ -517,7 +556,9 @@ def _detect_hibernate_major(root: Path) -> int | None:
             continue
         # Explicit Hibernate dependency or property wins.
         for pattern in (
-            r"hibernate-core[:\"'<>\s=]*([0-9]+)\.",
+            r"hibernate-core[:\"'<>\s=/]*([0-9]+)\.",
+            r"<artifactId>\s*hibernate-core\s*</artifactId>\s*<version>\s*([0-9]+)\.",
+            r"hibernate-core\s*</artifactId>[\s\S]{0,120}?<version>\s*([0-9]+)\.",
             r"<hibernate\.version>\s*([0-9]+)\.",
             r"hibernateVersion\s*[=:]\s*['\"]?([0-9]+)\.",
             r"org\.hibernate\.orm:hibernate-core:([0-9]+)\.",
@@ -553,6 +594,18 @@ def _validate_config(config: Config) -> None:
         raise ConfigError("sequences.initial_value must be >= 1")
     if config.migrations.start_version < 1:
         raise ConfigError("migrations.start_version must be >= 1")
+    if config.migrations.max_name_length < 1:
+        raise ConfigError("migrations.max_name_length must be >= 1")
+    if config.naming.max_identifier_length < 1:
+        raise ConfigError("naming.max_identifier_length must be >= 1")
+    if config.types.decimal_precision < 1:
+        raise ConfigError("types.decimal_precision must be >= 1")
+    if config.types.decimal_scale < 0:
+        raise ConfigError("types.decimal_scale must be >= 0")
+    if config.types.decimal_scale > config.types.decimal_precision:
+        raise ConfigError(
+            "types.decimal_scale must not be greater than types.decimal_precision"
+        )
     if "{version" not in config.migrations.filename or "{name}" not in config.migrations.filename:
         raise ConfigError(
             "migrations.filename must contain {version...} and {name}, "
@@ -560,7 +613,7 @@ def _validate_config(config: Config) -> None:
         )
     try:
         config.migrations.filename.format(version=1, name="x", slug="x")
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, IndexError, AttributeError) as exc:
         raise ConfigError(f"invalid migrations.filename: {exc}") from exc
     if not config.migrations.directory:
         raise ConfigError("migrations.directory must not be empty")
@@ -571,7 +624,7 @@ def render_default_config() -> str:
 
     return """\
 # pgroll-generator configuration
-# Docs: https://github.com/your-org/pgroll-generator
+# Docs: https://github.com/Scrumdapp/tools/tree/main/tools/pgroll-generator
 #
 # All paths are relative to this file.
 
@@ -579,7 +632,7 @@ def render_default_config() -> str:
 # Directories scanned for JPA entities.  Both Java and Kotlin are supported.
 roots = ["src/main/java", "src/main/kotlin"]
 include = ["**/*.java", "**/*.kt"]
-exclude = ["build/**", "target/**", "out/**", "test/**", "tests/**"]
+exclude = [".git/**", "build/**", "target/**", "out/**", "bin/**", "node_modules/**", "generated/**", "test/**", "tests/**"]
 
 [migrations]
 # pgroll migration directory.  Generated files use the V001__name.yaml format.
@@ -592,7 +645,6 @@ allow_drop_table = false
 allow_drop_column = false
 allow_drop_sequence = false
 allow_drop_index = true
-allow_constraint_changes = false
 
 [naming]
 # "spring" reproduces SpringPhysicalNamingStrategy (camelCase -> snake_case).

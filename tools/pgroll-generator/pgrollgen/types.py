@@ -48,6 +48,16 @@ DEFAULT_TYPE_MAPPINGS: dict[str, str] = {
     "java.util.UUID": "uuid",
     "byte[]": "bytea",
     "java.lang.Byte[]": "bytea",
+    # Kotlin array types.  ByteArray is binary; the rest map to PostgreSQL
+    # arrays of the corresponding element type.
+    "ByteArray": "bytea",
+    "IntArray": "integer[]",
+    "LongArray": "bigint[]",
+    "ShortArray": "smallint[]",
+    "FloatArray": "real[]",
+    "DoubleArray": "double precision[]",
+    "BooleanArray": "boolean[]",
+    "CharArray": "char(1)[]",
     "java.sql.Blob": "oid",
     "java.sql.Clob": "oid",
     "java.io.Serializable": "bytea",
@@ -79,6 +89,8 @@ _SIMPLE_ALIASES = {
     "Duration": "java.time.Duration",
     "Date": "java.util.Date",
     "Calendar": "java.util.Calendar",
+    "Time": "java.sql.Time",
+    "Timestamp": "java.sql.Timestamp",
     "UUID": "java.util.UUID",
     "Blob": "java.sql.Blob",
     "Clob": "java.sql.Clob",
@@ -91,6 +103,13 @@ _NUMERIC_TYPES = {
     "real",
     "double precision",
     "numeric",
+    "decimal",
+    "int",
+    "int2",
+    "int4",
+    "int8",
+    "float4",
+    "float8",
     "numeric(38,0)",
     "numeric(38,2)",
 }
@@ -104,6 +123,10 @@ class ParsedColumnDefinition:
     default: str | None = None
     nullable: bool | None = None
     unique: bool | None = None
+
+
+def _is_identifier_char(char: str) -> bool:
+    return char.isalnum() or char in "_$"
 
 
 def _split_top_level(text: str, keyword: str) -> tuple[str, str] | None:
@@ -130,13 +153,25 @@ def _split_top_level(text: str, keyword: str) -> tuple[str, str] | None:
         elif char == ")":
             depth = max(0, depth - 1)
         elif depth == 0 and lower.startswith(keyword, i):
-            before_ok = i == 0 or not lower[i - 1].isalnum()
+            before_ok = i == 0 or not _is_identifier_char(lower[i - 1])
             end = i + len(keyword)
-            after_ok = end >= len(text) or not lower[end].isalnum()
+            after_ok = end >= len(text) or not _is_identifier_char(lower[end])
             if before_ok and after_ok:
                 return text[:i], text[end:]
         i += 1
     return None
+
+
+def _extract_clause(
+    text: str, keyword: str
+) -> tuple[str, bool]:
+    """Remove one top-level *keyword* clause, preserving every other token."""
+
+    split = _split_top_level(text, keyword)
+    if split is None:
+        return text, False
+    before, after = split
+    return f"{before} {after}".strip(), True
 
 
 def parse_column_definition(value: str) -> ParsedColumnDefinition:
@@ -148,6 +183,7 @@ def parse_column_definition(value: str) -> ParsedColumnDefinition:
         boolean default false         -> type=boolean, default=false
         timestamp default now()       -> type=timestamp, default=now()
         bigint not null               -> type=bigint, nullable=False
+        varchar(20) not null unique   -> type=varchar(20), nullable=False, unique=True
     """
 
     text = value.strip().rstrip(";").strip()
@@ -159,24 +195,36 @@ def parse_column_definition(value: str) -> ParsedColumnDefinition:
     if split:
         text, default = split[0].strip(), split[1].strip()
         # SQL allows clauses after DEFAULT: `boolean default false not null`.
-        for keyword, flag in (("not null", "nullable"), ("unique", "unique")):
-            tail = _split_top_level(default, keyword)
-            if tail:
-                default = tail[0].strip()
-                if flag == "nullable":
-                    nullable = False
-                else:
-                    unique = True
-    split = _split_top_level(text, "not null")
-    if split:
-        text, _ = split
+        # Remove every top-level occurrence, not just the first, so
+        # `default false not null unique` keeps both flags.
+        while True:
+            default, found = _extract_clause(default, "not null")
+            if not found:
+                break
+            nullable = False
+        while True:
+            default, found = _extract_clause(default, "unique")
+            if not found:
+                break
+            unique = True
+
+    while True:
+        text, found = _extract_clause(text, "not null")
+        if not found:
+            break
         nullable = False
-        text = text.strip()
-    split = _split_top_level(text, "unique")
-    if split:
-        text, _ = split
+    while True:
+        text, found = _extract_clause(text, "unique")
+        if not found:
+            break
         unique = True
-        text = text.strip()
+
+    # Strip a trailing standalone NULL, but never the NULL in NOT NULL
+    # (already removed above).
+    trailing_null = re.search(r"(?i)\s+null\s*$", text)
+    if trailing_null:
+        text = text[: trailing_null.start()].strip()
+        nullable = True
 
     # Remove collation clauses that are not part of the type.
     text = re.sub(r"\s+collate\s+\S+$", "", text, flags=re.IGNORECASE).strip()
@@ -204,9 +252,14 @@ class TypeMapper:
         lowercase_column_definition: bool = True,
     ):
         self.mappings = dict(DEFAULT_TYPE_MAPPINGS)
+        #: Only the mappings the user configured; used so an explicit mapping
+        #: such as ``"List<String>" = "varchar(255)"`` wins over the built-in
+        #: generic/BigDecimal/byte[] handling.
+        self.custom_mappings: dict[str, str] = {}
         if mappings:
             for key, value in mappings.items():
                 self.mappings[key] = value
+                self.custom_mappings[key] = value
         self.decimal_precision = decimal_precision
         self.decimal_scale = decimal_scale
         self.lob_type = lob_type
@@ -264,16 +317,27 @@ class TypeMapper:
             if code == "UUID":
                 return "uuid"
             if code in {"ARRAY", "LONG32ARRAY", "LONG64ARRAY", "STRINGARRAY"}:
-                pass  # fall through to Java type
+                array = True
 
         if lob:
             return self.lob_type
 
+        # Respect an explicit user mapping for the complete, generic-preserving
+        # type name before the built-in BigDecimal/BigInteger/byte[] handling.
+        exact_name = java_type.strip().rstrip("?").strip()
+        if exact_name in self.custom_mappings:
+            mapped = self.custom_mappings[exact_name]
+            if length and mapped.startswith("varchar("):
+                return f"varchar({length})"
+            return mapped
+
         base = _base_type(java_type)
         normalized = base.strip()
+        raw_name = java_type.strip().rstrip("?").strip()
 
-        if array or normalized.endswith("[]"):
-            element = normalized[:-2].strip() if normalized.endswith("[]") else normalized
+        array_element = _array_element(raw_name)
+        if array or raw_name.endswith("[]") or array_element is not None:
+            element = array_element if array_element is not None else normalized
             if element in {"byte", "Byte", "java.lang.Byte"}:
                 return "bytea"
             element_type = self.map(
@@ -329,6 +393,40 @@ def _base_type(java_type: str) -> str:
     return text.strip()
 
 
+_ARRAY_CONTAINERS = {
+    "Array",
+    "List",
+    "MutableList",
+    "Set",
+    "MutableSet",
+    "Collection",
+    "MutableCollection",
+    "Iterable",
+    "java.util.List",
+    "java.util.Set",
+    "java.util.Collection",
+    "kotlin.Array",
+    "kotlin.collections.List",
+    "kotlin.collections.Set",
+}
+
+
+def _array_element(java_type: str) -> str | None:
+    """Return the element type for arrays, or ``None`` for scalar types.
+
+    Supports Java ``T[]``, Kotlin ``Array<T>`` and collection types used with
+    ``@JdbcTypeCode(SqlTypes.ARRAY)`` (``List<T>``, ``Set<T>``, ...).
+    """
+
+    text = java_type.strip().rstrip("?").strip()
+    if text.endswith("[]"):
+        return text[:-2].strip()
+    match = re.fullmatch(r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*<\s*(.+)\s*>", text)
+    if match and match.group(1) in _ARRAY_CONTAINERS:
+        return match.group(2).strip()
+    return None
+
+
 def is_numeric_type(sql_type: str) -> bool:
     lowered = sql_type.lower()
     return any(
@@ -349,19 +447,23 @@ def default_up_value(sql_type: str) -> str:
     """A conservative ``up``/``down`` expression for a NOT NULL column."""
 
     lowered = sql_type.lower()
+    # Arrays are checked before every numeric/date/uuid prefix so `int[]`,
+    # `timestamp[]`, etc. get the empty-array literal.
+    if lowered.endswith("[]"):
+        return "'{}'"
     if is_numeric_type(lowered):
         return "0"
     if lowered.startswith("bool"):
         return "false"
-    if lowered.startswith(("timestamp", "date", "time")):
-        if lowered.startswith("date"):
-            return "CURRENT_DATE"
+    if lowered.startswith("timestamp"):
         return "now()"
+    if lowered.startswith("date"):
+        return "CURRENT_DATE"
+    if lowered.startswith("time"):
+        return "CURRENT_TIME"
     if lowered.startswith("uuid"):
         return "gen_random_uuid()"
     if lowered.startswith("json"):
-        return "'{}'"
-    if lowered.endswith("[]"):
         return "'{}'"
     if lowered == "interval":
         return "'0 seconds'"

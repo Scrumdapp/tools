@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Generate pgroll migrations from Spring Data JPA / Hibernate entities"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "GNU General Public Liscence V3.0" }
+license = { text = "GPL-3.0-only" }
 authors = [{ name = "pgroll-generator contributors" }]
 keywords = ["pgroll", "postgres", "migrations", "spring", "jpa", "hibernate"]
 classifiers = [

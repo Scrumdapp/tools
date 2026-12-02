@@ -33,6 +33,30 @@
           (_: tool: tool.packages.${system}.default)
           toolInputs;
 
+        # Forward each tool's test check so `nix flake check` runs the unit
+        # suites, not just the package builds.
+        toolChecks = builtins.mapAttrs
+          (_: tool: tool.checks.${system}.default)
+          toolInputs;
+
+        # Keep generated state out of any source copy used by this flake.
+        source = nixpkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            let
+              name = baseNameOf (toString path);
+            in
+            !(builtins.elem name [
+              ".venv"
+              "venv"
+              ".coverage"
+              "htmlcov"
+              "__pycache__"
+              "result"
+            ])
+            && !(nixpkgs.lib.hasPrefix "result-" name);
+        };
+
         # The packaged (runnable) version of each tool.
         # Uses the tool's own `apps.<system>.default` when it defines one and
         # otherwise runs the default package's main program.
@@ -49,8 +73,8 @@
       {
         inherit packages apps;
 
-        # `nix flake check` builds every registered tool.
-        checks = packages;
+        # `nix flake check` builds every registered tool's tests.
+        checks = toolChecks;
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [ git nix ];

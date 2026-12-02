@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 
@@ -43,10 +45,17 @@ def build_plan(
     config: Config,
     *,
     name: str | None = None,
+    files: list[MigrationFile] | None = None,
+    extraction: ExtractionResult | None = None,
+    extra_warnings: list[str] | None = None,
 ) -> GenerationPlan:
-    files, scan_warnings = scan_migrations(config)
+    if files is None:
+        files, scan_warnings = scan_migrations(config)
+    else:
+        scan_warnings = list(extra_warnings or [])
     replayed = replay_migrations(files, config)
-    extraction: ExtractionResult = extract_schema(config)
+    if extraction is None:
+        extraction = extract_schema(config)
     schema = extraction.schema
     old_schema = replayed.schema
     initial = not files
@@ -70,25 +79,67 @@ def build_plan(
 
     version = next_version(config, files)
     file_specs: list[tuple[str, str, list[dict[str, object]]]] = []
+    schema_spec: tuple[str, str, list[dict[str, object]]] | None = None
     if diff.has_schema_changes:
         schema_name = name or ("init" if initial else diff.schema_name)
-        file_specs.append(("schema", schema_name, diff.schema_operations))
+        schema_spec = ("schema", schema_name, diff.schema_operations)
+
+    # Sequences must exist before a new table/column DEFAULT can call
+    # nextval(...), but CHECK constraints must run after schema type changes.
+    # Split the generated SQL when both constraints apply.
+    early_sql_spec: tuple[str, str, list[dict[str, object]]] | None = None
+    late_sql_spec: tuple[str, str, list[dict[str, object]]] | None = None
     if diff.has_sequence_changes:
-        sequence_name = diff.sequence_name
-        if initial:
+        sequence_name = name if (name and not diff.has_schema_changes) else diff.sequence_name
+        if initial and not (name and not diff.has_schema_changes):
             sequence_name = "create_sequences"
-        if name and not diff.has_schema_changes:
-            sequence_name = name
-        up = "\n".join(diff.sql_up)
-        if diff.sql_up and not up.endswith("\n"):
-            up += "\n"
-        sql: dict[str, object] = {"up": up}
-        if diff.sql_down:
-            down = "\n".join(diff.sql_down)
-            if not down.endswith("\n"):
-                down += "\n"
-            sql["down"] = down
-        file_specs.append(("sql", sequence_name, [{"sql": sql}]))
+        created_sequences = _created_sequence_names(diff.sql_up)
+        if schema_spec is not None and created_sequences and _schema_uses_sequences(
+            diff.schema_operations, created_sequences
+        ):
+            early_up = [
+                statement
+                for statement in diff.sql_up
+                if _statement_creates_sequence(statement)
+            ]
+            early_down = [
+                f"DROP SEQUENCE IF EXISTS {_sql_identifier(name)};"
+                for name in sorted(created_sequences)
+            ]
+            remaining_up = [
+                statement
+                for statement in diff.sql_up
+                if statement not in early_up
+            ]
+            remaining_down = [
+                statement
+                for statement in diff.sql_down
+                if not _statement_drops_sequence(statement, created_sequences)
+            ]
+            early_sql_spec = (
+                "sql",
+                "create_sequences",
+                [_sql_operation(early_up, early_down)],
+            )
+            if remaining_up:
+                late_sql_spec = (
+                    "sql",
+                    sequence_name,
+                    [_sql_operation(remaining_up, remaining_down)],
+                )
+        else:
+            late_sql_spec = (
+                "sql",
+                sequence_name,
+                [_sql_operation(diff.sql_up, diff.sql_down)],
+            )
+
+    if early_sql_spec is not None:
+        file_specs.append(early_sql_spec)
+    if schema_spec is not None:
+        file_specs.append(schema_spec)
+    if late_sql_spec is not None:
+        file_specs.append(late_sql_spec)
 
     for kind, migration_name, operations in file_specs:
         filename = render_filename(config, version, migration_name)
@@ -112,6 +163,90 @@ def build_plan(
     return plan
 
 
+def _sql_operation(up: list[str], down: list[str]) -> dict[str, object]:
+    up_text = "\n".join(up)
+    if up and not up_text.endswith("\n"):
+        up_text += "\n"
+    sql: dict[str, object] = {"up": up_text}
+    if down:
+        down_text = "\n".join(down)
+        if not down_text.endswith("\n"):
+            down_text += "\n"
+        sql["down"] = down_text
+    return {"sql": sql}
+
+
+_SEQ_CREATE_NAME_RE = re.compile(
+    r'(?is)^CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?SEQUENCE\s+'
+    r'(?:IF\s+NOT\s+EXISTS\s+)?'
+    r'(?P<name>"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)'
+)
+_SEQ_DROP_NAME_RE = re.compile(
+    r'(?is)^DROP\s+SEQUENCE\s+(?:IF\s+EXISTS\s+)?'
+    r'(?P<name>"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)'
+)
+_NEXTVAL_NAME_RE = re.compile(r"(?i)nextval\s*\(\s*'([^']+)'")
+
+
+def _normalize_sequence_name(raw: str) -> str:
+    name = raw.strip()
+    if name.startswith('"') and name.endswith('"'):
+        name = name[1:-1].replace('""', '"')
+    elif "." in name:
+        name = name.rsplit(".", 1)[-1]
+    return name
+
+
+def _sql_identifier(name: str) -> str:
+    from .diff import sql_ident
+
+    return sql_ident(name)
+
+
+def _statement_creates_sequence(statement: str) -> bool:
+    return _SEQ_CREATE_NAME_RE.match(statement.strip()) is not None
+
+
+def _statement_drops_sequence(statement: str, names: set[str]) -> bool:
+    match = _SEQ_DROP_NAME_RE.match(statement.strip())
+    if not match:
+        return False
+    return _normalize_sequence_name(match.group("name")) in names
+
+
+def _created_sequence_names(statements: list[str]) -> set[str]:
+    names: set[str] = set()
+    for statement in statements:
+        match = _SEQ_CREATE_NAME_RE.match(statement.strip())
+        if match:
+            names.add(_normalize_sequence_name(match.group("name")))
+    return names
+
+
+def _iter_strings(value: object):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _schema_uses_sequences(
+    operations: list[dict[str, object]], names: set[str]
+) -> bool:
+    if not names:
+        return False
+    for operation in operations:
+        for text in _iter_strings(operation):
+            for reference in _NEXTVAL_NAME_RE.findall(text):
+                if _normalize_sequence_name(reference) in names:
+                    return True
+    return False
+
+
 def _render_migration(operations: list[dict[str, object]], filename: str) -> str:
     if filename.lower().endswith(".json"):
         return json.dumps({"operations": operations}, indent=2) + "\n"
@@ -122,13 +257,44 @@ def write_plan(config: Config, plan: GenerationPlan) -> list[Path]:
     if not plan.files:
         return []
 
+    targets = [(item, config.migrations_dir / item.filename) for item in plan.files]
+    seen: set[Path] = set()
+    for _, path in targets:
+        if path in seen:
+            raise GenerationError(f"refusing to write duplicate migration path {path}")
+        seen.add(path)
+        if path.exists():
+            # Check every target before writing anything, so a multi-file plan
+            # never leaves a partial set behind.
+            raise GenerationError(f"refusing to overwrite existing migration {path}")
+
     config.migrations_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    for item in plan.files:
-        path = config.migrations_dir / item.filename
-        if path.exists():
-            raise GenerationError(f"refusing to overwrite existing migration {path}")
-        path.write_text(item.content, encoding="utf-8", newline="\n")
+    for item, path in targets:
+        try:
+            descriptor = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+            )
+        except FileExistsError as exc:
+            for created in written:
+                created.unlink(missing_ok=True)
+            raise GenerationError(
+                f"refusing to overwrite existing migration {path}"
+            ) from exc
+        except OSError as exc:
+            for created in written:
+                created.unlink(missing_ok=True)
+            raise GenerationError(f"cannot write migration {path}: {exc}") from exc
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(item.content)
+        except Exception as exc:
+            path.unlink(missing_ok=True)
+            for created in written:
+                created.unlink(missing_ok=True)
+            if isinstance(exc, OSError):
+                raise GenerationError(f"cannot write migration {path}: {exc}") from exc
+            raise
         written.append(path)
     return written
 

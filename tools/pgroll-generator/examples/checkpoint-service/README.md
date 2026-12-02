@@ -13,10 +13,10 @@ migrations/
 The entities are Kotlin, use `jakarta.persistence`, Hibernate 6 sequences and
 Spring's camel-case-to-underscore naming.
 
-Regenerate from scratch:
+Regenerate from scratch (run from `tools/pgroll-generator`):
 
 ```bash
-rm -rf migrations
+rm -rf examples/checkpoint-service/migrations
 python -m pgrollgen generate -c examples/checkpoint-service/pgrollgen.toml
 ```
 

@@ -14,7 +14,7 @@
         pythonPackages = pkgs.python312Packages;
         pyyaml = pythonPackages.pyyaml;
 
-        # Keep generated state (.devenv, build, dist, ...) out of the store copy.
+        # Keep generated state (.venv, build, dist, coverage, ...) out of the store copy.
         source = nixpkgs.lib.cleanSourceWith {
           src = ./.;
           filter = path: type:
@@ -25,11 +25,16 @@
               ".devenv"
               ".direnv"
               ".pytest_cache"
+              ".venv"
+              "venv"
               "__pycache__"
               "build"
               "dist"
               "result"
+              ".coverage"
+              "htmlcov"
             ])
+            && !(nixpkgs.lib.hasPrefix "result-" name)
             && !(nixpkgs.lib.hasSuffix ".egg-info" name)
             && !(nixpkgs.lib.hasSuffix ".pyc" name);
         };
@@ -42,7 +47,7 @@
           build-system = [ pythonPackages.setuptools ];
           meta = with pkgs.lib; {
             description = "Generate pgroll migrations from Spring Data JPA / Hibernate entities";
-            license = licenses.mit;
+            license = licenses.gpl3Only;
             mainProgram = "pgrollgen";
             platforms = platforms.unix;
           };

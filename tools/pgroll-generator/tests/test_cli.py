@@ -7,6 +7,73 @@ from pathlib import Path
 from .helpers import copy_fixture, migration_files, read_yaml, run_cli
 
 
+class RegressionCliTests(unittest.TestCase):
+    def test_global_flags_before_subcommand_are_not_clobbered(self):
+        root = copy_fixture("java-app")
+        generated = run_cli(root, "generate")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        check = run_cli(root, "-c", "pgrollgen.toml", "-v", "generate", "--check")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("up to date", check.stdout)
+
+    def test_dry_run_json_is_json(self):
+        root = copy_fixture("java-app")
+        result = run_cli(root, "generate", "--dry-run", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["dryRun"])
+        self.assertEqual(payload["files"][0]["file"], "V001__init.yaml")
+        self.assertIn("operations", payload["files"][0]["content"])
+        self.assertEqual(migration_files(root), [])
+
+    def test_init_uses_config_parent_and_creates_parents(self):
+        root = copy_fixture("java-app")
+        (root / "pgrollgen.toml").unlink()
+        result = run_cli(root, "-c", "conf/nested/custom.toml", "init")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((root / "conf/nested/custom.toml").exists())
+        self.assertTrue((root / "conf/nested/migrations").is_dir())
+
+    def test_init_rejects_non_toml_config(self):
+        root = copy_fixture("java-app")
+        (root / "pgrollgen.toml").unlink()
+        result = run_cli(root, "-c", "custom.yaml", "init")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("TOML", result.stderr)
+
+    def test_status_respects_custom_filename_template(self):
+        root = copy_fixture("java-app")
+        config_path = root / "pgrollgen.toml"
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8").replace(
+                'filename = "V{version:03d}__{name}.yaml"',
+                'filename = "V{version:03d}_{name}.yaml"',
+            ),
+            encoding="utf-8",
+        )
+        generated = run_cli(root, "generate")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        files = migration_files(root)
+        self.assertTrue(files)
+        self.assertTrue(files[0].name.startswith("V001_"))
+        self.assertNotIn("__", files[0].name)
+
+        status = run_cli(root, "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("next V003_migration", status.stdout)
+
+    def test_status_json_reports_scan_errors_structured(self):
+        root = copy_fixture("java-app")
+        migrations = root / "migrations"
+        migrations.mkdir()
+        for name in ("V001__a.yaml", "V001__b.yaml"):
+            (migrations / name).write_text("operations: []\n", encoding="utf-8")
+        result = run_cli(root, "status", "--json")
+        self.assertEqual(result.returncode, 2)
+        payload = json.loads(result.stdout)
+        self.assertIn("duplicate migration version", payload["error"])
+
+
 class GenerateCliTests(unittest.TestCase):
     def test_initial_generate_is_idempotent_and_checkable(self):
         root = copy_fixture("java-app")

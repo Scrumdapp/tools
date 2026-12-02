@@ -47,6 +47,25 @@ class SpringNamingTests(unittest.TestCase):
         self.assertEqual(naming.column("myField"), "my_field")
 
 
+class RegressionNamingTests(unittest.TestCase):
+    def test_underscore_and_dot_do_not_double_up(self):
+        self.assertEqual(spring_snake_case("Order_Items"), "order_items")
+        self.assertEqual(spring_snake_case("my.URLValue"), "my_url_value")
+
+    def test_truncate_uses_utf8_bytes_and_small_limits(self):
+        value = "é" * 40
+        truncated = truncate_identifier(value, 63)
+        self.assertLessEqual(len(truncated.encode("utf-8")), 63)
+        self.assertEqual(truncated, truncate_identifier(value, 63))
+
+        tiny = truncate_identifier(value, 5)
+        self.assertLessEqual(len(tiny.encode("utf-8")), 5)
+        self.assertNotIn("\ufffd", tiny)
+
+        self.assertEqual(truncate_identifier("identifier", 0), "")
+
+
+
 class IdentifierTests(unittest.TestCase):
     def test_truncate_is_stable_and_unique(self):
         long_a = "a" * 70

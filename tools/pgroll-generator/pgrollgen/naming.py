@@ -51,6 +51,11 @@ def spring_snake_case(name: str) -> str:
     i = 1
     while i < len(chars) - 1:
         before, current, after = chars[i - 1], chars[i], chars[i + 1]
+        if before == "_":
+            # An underscore (or a dot normalised to one above) already
+            # separates the words; never turn it into a double underscore.
+            i += 1
+            continue
         if (before.islower() and current.isupper()) or (
             current.isupper() and after.islower()
         ):
@@ -105,19 +110,36 @@ def render_pattern(pattern: str, **values: object) -> str:
         raise ValueError(f"invalid naming pattern {pattern!r}: {exc}") from exc
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Return the longest prefix of *text* that fits in *max_bytes* UTF-8 bytes."""
+
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def truncate_identifier(name: str, max_length: int = 63) -> str:
     """Shorten a PostgreSQL identifier deterministically.
 
-    PostgreSQL silently truncates identifiers to 63 bytes, which can create
-    collisions.  We keep a stable hash suffix instead so generated constraint
-    and index names remain unique across runs.
+    PostgreSQL silently truncates identifiers to 63 *bytes* (not characters),
+    which can create collisions and split a multi-byte character.  We keep a
+    stable hash suffix instead so generated constraint and index names remain
+    unique across runs, and truncate on UTF-8 byte boundaries.
     """
 
-    if len(name) <= max_length:
+    if max_length <= 0:
+        return ""
+    if len(name.encode("utf-8")) <= max_length:
         return name
+    # A suffix needs a separator plus eight hexadecimal digest characters.
+    if max_length <= 9:
+        return _truncate_utf8(name, max_length)
     digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
     keep = max_length - len(digest) - 1
-    return f"{name[:keep]}_{digest}"
+    return f"{_truncate_utf8(name, keep)}_{digest}"
 
 
 def slugify(value: str, max_length: int = 60) -> str:

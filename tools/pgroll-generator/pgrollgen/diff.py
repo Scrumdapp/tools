@@ -55,12 +55,17 @@ def diff_schemas(old: Schema, new: Schema, config: Config) -> DiffResult:
     old_tables = old_schema.tables
     new_tables = new.tables
 
-    # Removed tables (unless they were renamed away).
+    # Removed tables (unless they were renamed away).  Emit the drop operations
+    # after existing-table column changes: dropping a column on a surviving
+    # table must happen before the table it references disappears.
+    dropped_table_names: list[str] = []
+    dropped_tables: dict[str, Table] = {}
     for old_name, old_table in list(old_tables.items()):
         if old_name in new_tables:
             continue
         if config.migrations.allow_drop_table:
-            result.schema_operations.append({"drop_table": {"name": old_name}})
+            dropped_table_names.append(old_name)
+            dropped_tables[old_name] = old_table
             ctx.warnings.append(
                 f"table {old_name!r} will be dropped (allow_drop_table = true)"
             )
@@ -119,7 +124,18 @@ def diff_schemas(old: Schema, new: Schema, config: Config) -> DiffResult:
         _diff_constraints(old_table, new_table, ctx, result, dropped_columns)
         _diff_indexes(old_table, new_table, ctx, result, dropped_columns)
 
+    # Drop tables in reverse dependency order (children before parents), after
+    # every surviving table's drop_column so FK references are released first.
+    if dropped_table_names:
+        creation_order = _order_new_tables(
+            list(dropped_table_names), dropped_tables, set()
+        )
+        for name in reversed(creation_order):
+            result.schema_operations.append({"drop_table": {"name": name}})
+
     _diff_sequences(old_schema, new, ctx, result)
+
+    _check_rename_conflicts(ctx, result)
 
     if ctx.errors:
         raise GenerationError("\n".join(ctx.errors))
@@ -349,6 +365,16 @@ def _apply_column_renames(
                         and column.references.column == old_column_name
                     ):
                         column.references.column = new_column.name
+                for constraint in other_table.constraints:
+                    if (
+                        constraint.references
+                        and constraint.references.table == table_name
+                        and constraint.references.column == old_column_name
+                    ):
+                        constraint.references.column = new_column.name
+            for sequence in old.sequences.values():
+                if sequence.table == table_name and sequence.column == old_column_name:
+                    sequence.column = new_column.name
             ctx.column_renames.setdefault(table_name, {})[
                 old_column_name
             ] = new_column.name
@@ -460,18 +486,10 @@ def _pair_renamed_columns(
             remaining_old.remove(old)
             remaining_new.remove(new)
 
-    # If the rename also changed the column shape, still pair an unambiguous
-    # single leftover on each side.
-    paired_old = {old_column_name for old_column_name, _ in pairs}
-    paired_new = {id(column) for _, column in pairs}
-    leftover_old = [
-        entry for entry in old_entries if entry[1] not in paired_old
-    ]
-    leftover_new = [
-        column for column in new_columns if id(column) not in paired_new
-    ]
-    if len(leftover_old) == 1 and len(leftover_new) == 1:
-        pairs.append((leftover_old[0][1], leftover_new[0]))
+    # Deliberately no unconditional one-to-one fallback: pairing an unrelated
+    # dropped column with a new column of a different type would fabricate a
+    # rename_column + CAST and bypass allow_drop_column.  A rename that also
+    # changes the type must be written manually.
     return pairs
 
 
@@ -500,6 +518,70 @@ def _rename_column_in_metadata(table: Table, old: str, new: str) -> None:
         constraint.columns = [new if column == old else column for column in constraint.columns]
     for index in table.indexes:
         index.columns = [new if column == old else column for column in index.columns]
+
+
+def _check_rename_conflicts(ctx: _Ctx, result: DiffResult) -> None:
+    """Reject a rename and a change to the renamed object in one migration.
+
+    pgroll applies a migration as a single logical unit, so a
+    ``rename_table``/``rename_column`` cannot be followed by an operation that
+    already uses the new name.  The caller must generate the rename on its own
+    and then re-run to emit the follow-up change.
+    """
+
+    if not ctx.table_renames and not ctx.column_renames:
+        return
+    renamed_tables = set(ctx.table_renames.values())
+    renamed_columns = {
+        (table_name, new_name)
+        for table_name, renames in ctx.column_renames.items()
+        for new_name in renames.values()
+    }
+
+    def conflict(kind: str, target: str) -> None:
+        ctx.errors.append(
+            f"{kind} targets {target} after it was renamed in the same migration. "
+            "pgroll requires rename_table/rename_column to be applied in their own "
+            "migration; generate the rename first, then re-run pgrollgen to emit "
+            "the remaining change."
+        )
+
+    for operation in result.schema_operations:
+        if not operation:
+            continue
+        kind = next(iter(operation))
+        value = operation[kind]
+        if kind in {"rename_table", "rename_column"}:
+            continue
+        if kind == "drop_table":
+            if value["name"] in renamed_tables:
+                conflict(kind, f"table {value['name']!r}")
+            continue
+        if kind == "create_table":
+            if value["name"] in renamed_tables:
+                conflict(kind, f"table {value['name']!r}")
+            continue
+
+        table_name = value.get("table")
+        if table_name in renamed_tables:
+            conflict(kind, f"table {table_name!r}")
+            continue
+        if kind in {"add_column", "alter_column", "drop_column"}:
+            column = (
+                value["column"]
+                if isinstance(value["column"], str)
+                else value["column"]["name"]
+            )
+            if (table_name, column) in renamed_columns:
+                conflict(kind, f"column {table_name}.{column}")
+            continue
+        if kind in {"create_index", "drop_index", "create_constraint", "drop_constraint"}:
+            columns = value.get("columns") or []
+            for column in columns:
+                name = column["column"] if isinstance(column, dict) else column
+                if (table_name, name) in renamed_columns:
+                    conflict(kind, f"column {table_name}.{name}")
+                    break
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +673,19 @@ def _alter_column(
             "automatically; write a manual migration"
         )
         return
+    reference_modified = (
+        old.references is not None
+        and new.references is not None
+        and references_changed
+    )
+    if reference_modified:
+        ctx.errors.append(
+            f"{new_table.name}.{new.name}: changing an existing foreign key is not "
+            "generated automatically because pgroll cannot replace it in place. "
+            f"Add a manual drop_constraint for {old.references.name!r} before the "
+            "alteration (or split the change into a separate migration)."
+        )
+        return
 
     if not any(
         [
@@ -608,8 +703,13 @@ def _alter_column(
         "table": new_table.name,
         "column": new.name,
     }
-    up_expr = f"CAST({new.name} AS {new.sql_type})" if type_changed else new.name
-    down_expr = f"CAST({new.name} AS {old.sql_type})" if type_changed else new.name
+    column_sql = sql_ident(new.name)
+    up_expr = (
+        f"CAST({column_sql} AS {new.sql_type})" if type_changed else column_sql
+    )
+    down_expr = (
+        f"CAST({column_sql} AS {old.sql_type})" if type_changed else column_sql
+    )
 
     if type_changed:
         operation["type"] = new.sql_type
@@ -617,8 +717,17 @@ def _alter_column(
     if nullable_changed:
         operation["nullable"] = new.nullable
         if not new.nullable:
-            fill = _up_value(new, ctx, for_alter=True)
+            # Tightening NOT NULL: an explicit new default is the best backfill.
+            fill = (
+                new.default
+                if new.default is not None
+                else _up_value(new, ctx, for_alter=True)
+            )
             up_expr = f"COALESCE({up_expr}, {fill})"
+        else:
+            # Relaxing NOT NULL: the down migration must restore a non-null
+            # value, so wrap the expression in COALESCE.
+            down_expr = f"COALESCE({down_expr}, {_down_value(old, ctx)})"
 
     if unique_added:
         operation["unique"] = {
@@ -721,16 +830,19 @@ def _diff_constraints(
         for constraint in new_table.constraints
         if constraint.type == "check"
     }
-    for expression, constraint in new_checks.items():
-        if expression in old_checks:
-            continue
-        _check_constraint_sql(result, new_table.name, constraint, add=True)
+    # Drop old CHECK constraints before adding new ones: editing a @Check
+    # expression keeps the same constraint name, and PostgreSQL rejects the
+    # ADD while the old name still exists.
     for expression, constraint in old_checks.items():
         if expression in new_checks:
             continue
         if set(constraint.columns) & dropped_columns:
             continue
         _check_constraint_sql(result, new_table.name, constraint, add=False)
+    for expression, constraint in new_checks.items():
+        if expression in old_checks:
+            continue
+        _check_constraint_sql(result, new_table.name, constraint, add=True)
 
 
 def _diff_indexes(
@@ -753,15 +865,22 @@ def _diff_indexes(
             result.schema_operations.append(_create_index_op(new_table, index))
             continue
         old = old_indexes[name]
-        if old.columns != index.columns or old.unique != index.unique:
+        if (
+            old.columns != index.columns
+            or old.unique != index.unique
+            or old.method != index.method
+            or old.predicate != index.predicate
+        ):
             if not ctx.config.migrations.allow_drop_index:
                 ctx.errors.append(
                     f"{new_table.name}: index {name!r} changed but "
                     "migrations.allow_drop_index = false"
                 )
                 continue
-            if not (set(old.columns) & dropped_columns):
-                result.schema_operations.append({"drop_index": {"name": name}})
+            # pgroll's drop_column does not physically drop an index during
+            # `start`, so always drop the old index before recreating it, even
+            # when its definition referenced a column that is being dropped.
+            result.schema_operations.append({"drop_index": {"name": name}})
             result.schema_operations.append(_create_index_op(new_table, index))
     for name, old in old_indexes.items():
         if name in new_indexes:
@@ -814,6 +933,26 @@ def _diff_sequences(
                 renamed_sequences[old_name] = new_name
                 del old_sequences[old_name]
                 del new_sequences[new_name]
+                # A rename followed by option changes must still emit the
+                # ALTER SEQUENCE statements instead of silently dropping them.
+                if old_seq.allocation_size != new_seq.allocation_size:
+                    result.sql_up.append(
+                        f"ALTER SEQUENCE {sql_ident(new_name)} INCREMENT BY "
+                        f"{new_seq.allocation_size};"
+                    )
+                    down_actions.append(
+                        f"ALTER SEQUENCE {sql_ident(new_name)} INCREMENT BY "
+                        f"{old_seq.allocation_size};"
+                    )
+                if old_seq.initial_value != new_seq.initial_value:
+                    result.sql_up.append(
+                        f"ALTER SEQUENCE {sql_ident(new_name)} RESTART WITH "
+                        f"{new_seq.initial_value};"
+                    )
+                    down_actions.append(
+                        f"ALTER SEQUENCE {sql_ident(new_name)} RESTART WITH "
+                        f"{old_seq.initial_value};"
+                    )
                 ctx.warnings.append(
                     f"sequence {old_name!r} renamed to {new_name!r}"
                 )
@@ -975,7 +1114,10 @@ def _create_constraint_op(
         operation["columns"] = list(constraint.columns)
     if constraint.check:
         operation["check"] = constraint.check
-    up = {column: expressions.get(column, column) for column in constraint.columns}
+    up = {
+        column: sql_ident(expressions.get(column, column))
+        for column in constraint.columns
+    }
     down = dict(up)
     operation["up"] = up
     operation["down"] = down
@@ -995,8 +1137,8 @@ def _deferred_fk_op(
             "table": reference.table,
             "columns": [reference.column],
         },
-        "up": {column.name: column.name},
-        "down": {column.name: column.name},
+        "up": {column.name: sql_ident(column.name)},
+        "down": {column.name: sql_ident(column.name)},
     }
     if reference.on_delete:
         operation["references"]["on_delete"] = reference.on_delete
@@ -1273,12 +1415,14 @@ def _is_serial(sql_type: str) -> bool:
 
 
 def _lookup_configured(mapping: dict[str, str], sql_type: str) -> str | None:
-    lowered = sql_type.lower()
-    if lowered in mapping:
-        return mapping[lowered]
+    target = _type_key(sql_type)
     for key, value in mapping.items():
-        key_lower = key.lower()
-        if lowered == key_lower or lowered.startswith(key_lower + "(") or lowered.startswith(
+        if _type_key(key) == target:
+            return value
+    # Fall back to a prefix match for parameterised/alias forms.
+    for key, value in mapping.items():
+        key_lower = _type_key(key)
+        if target == key_lower or target.startswith(key_lower + "(") or target.startswith(
             key_lower + " "
         ):
             return value
@@ -1303,7 +1447,14 @@ def _down_value(column: Column, ctx: _Ctx) -> str:
         return configured
     if column.nullable:
         return "NULL"
-    return default_up_value(column.sql_type)
+    value = default_up_value(column.sql_type)
+    if value == "NULL":
+        raise GenerationError(
+            f"{column.name}: cannot guess a 'down' value for NOT NULL type "
+            f"{column.sql_type!r}. Configure [migrations.drop_column_down] with "
+            f"\"{_type_key(column.sql_type)}\" = \"...\"."
+        )
+    return value
 
 
 def sql_ident(name: str) -> str:

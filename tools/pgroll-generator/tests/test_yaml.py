@@ -100,6 +100,84 @@ operations:
         self.assertIn("number: '123'", text)
 
 
+    def test_block_scalar_chomping_and_indent_round_trip(self):
+        cases = {
+            "first\nsecond": "|-",
+            "one trailing\n": "|",
+            "two trailing\n\n": "|+",
+            "  indented\nbase\n": "|2",
+        }
+        for value, header in cases.items():
+            with self.subTest(value=value):
+                text = dump_yaml({"key": value})
+                self.assertIn(f"key: {header}", text)
+                self.assertEqual(load_yaml(text)["key"], value)
+
+    def test_carriage_return_is_not_silently_converted(self):
+        value = "first\r\nsecond"
+        text = dump_yaml({"key": value})
+        self.assertIn('"first\\r\\nsecond"', text)
+        self.assertEqual(load_yaml(text)["key"], value)
+
+    def test_reserved_keys_and_unsafe_scalars_are_quoted(self):
+        text = dump_yaml(
+            {
+                "true": "x",
+                "0x10": "0x10",
+                "1_000": "1_000",
+                ".inf": ".inf",
+                "control": "a\x01b",
+            }
+        )
+        self.assertIn("'true': x", text)
+        self.assertIn("'0x10'", text)
+        self.assertIn("'1_000'", text)
+        self.assertIn("'.inf'", text)
+        self.assertIn('"a\\x01b"', text)
+        parsed = load_yaml(text)
+        self.assertEqual(parsed["0x10"], "0x10")
+        self.assertEqual(parsed["1_000"], "1_000")
+
+    def test_apostrophes_and_tabs_do_not_enter_quote_mode(self):
+        parsed = load_yaml("key: don't # real comment\n")
+        self.assertEqual(parsed["key"], "don't")
+        parsed = load_yaml("key:\tvalue\n")
+        self.assertEqual(parsed["key"], "value")
+        parsed = load_yaml("- \tvalue\n")
+        self.assertEqual(parsed, ["value"])
+
+    def test_document_marker_inline_value_is_kept(self):
+        self.assertEqual(load_yaml("--- key: value\n"), {"key": "value"})
+        self.assertEqual(load_yaml("--- value\n"), "value")
+
+    def test_block_scalar_inside_compact_sequence_mapping_does_not_swallow_siblings(self):
+        doc = """
+operations:
+  - sql:
+      up: |-
+        SELECT 1;
+      down: SELECT 0;
+"""
+        parsed = load_yaml(doc)
+        self.assertEqual(
+            parsed,
+            {"operations": [{"sql": {"up": "SELECT 1;", "down": "SELECT 0;"}}]},
+        )
+
+    def test_block_header_trailing_whitespace_without_comment(self):
+        parsed = load_yaml("key: |   \n  value\n")
+        self.assertEqual(parsed["key"], "value\n")
+
+    def test_tab_after_block_scalar_content_indent(self):
+        parsed = load_yaml("key: |\n  \tvalue\n")
+        self.assertEqual(parsed["key"], "\tvalue\n")
+
+    def test_trailing_unparsed_lines_are_rejected(self):
+        with self.assertRaises(ValueError) as context:
+            load_yaml("a: 1\nb:\n    c: 2\n  d: 3\n")
+        self.assertIn("line 4", str(context.exception))
+
+
 class YamlLoaderTests(unittest.TestCase):
     def test_empty_and_comments_only(self):
         self.assertIsNone(load_yaml(""))

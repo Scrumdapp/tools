@@ -1,7 +1,8 @@
 # Verification
 
-This file records how the generator was verified. Commands are run from the
-repository root.
+This file records how the generator was verified. Commands are run from
+`tools/pgroll-generator` unless a step says otherwise (for example the root
+flake commands, which run from the repository root).
 
 ## Unit and CLI suite
 
@@ -9,7 +10,7 @@ repository root.
 python -m unittest discover -s tests -t . -v
 ```
 
-Expected: **116 tests, 1 skipped** (the skip is the opt-in pgroll integration
+Expected: **193 tests, 1 skipped** (the skip is the opt-in pgroll integration
 test unless `PGROLL_BIN`/`PGROLL_TEST_URL` are set).
 
 The same suite was also run on Linux with Python 3.12:
@@ -50,32 +51,20 @@ nix run .# -- --version
 # 0.1.0
 ```
 
-The devenv shell is entered with `nix develop --no-pure-eval` (the flag is
-required for devenv's project-root detection in flake mode):
+The development shell is entered with `nix develop`:
 
 ```bash
-nix develop --no-pure-eval --command sh -c \
-  'python --version && python -c "import yaml; print(yaml.__version__)" && pgrollgen --version'
+nix develop -c sh -c \
+  'python --version && python -c "import yaml; print(yaml.__version__)" && python -m pgrollgen --version'
 ```
 
 Observed:
 
 ```text
-pgroll-generator dev shell
-  pgrollgen --help       run the CLI
-  generate               generate migrations
-  check                  CI check (exit 1 when pending)
-  test                   run the unit suite
-  build                  build a wheel into ./dist
-0.1.0
 Python 3.12.16
 6.0.3
 0.1.0
 ```
-
-`devenv.nix` provides the same Python 3.12 + PyYAML environment for
-`devenv shell`, plus the `generate`, `check`, `test`, `build` and `lint`
-scripts and an `enterTest` hook for `devenv test`.
 
 ## pgroll integration
 

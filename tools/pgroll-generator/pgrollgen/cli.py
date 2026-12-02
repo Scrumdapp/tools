@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import Config, load_config, render_default_config
-from .errors import ConfigError, GenerationError, MigrationError, PgrollGenError
+from .errors import ConfigError, GenerationError, MigrationError, PgrollGenError, SourceError
 from .extract import extract_schema
 from .generate import (
     build_plan,
@@ -18,7 +18,7 @@ from .generate import (
     summarize_operations,
     write_plan,
 )
-from .migrations import next_version, scan_migrations
+from .migrations import next_version, render_filename, scan_migrations
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="generate the next pgroll migration(s)",
         description="Generate the next pgroll migration(s) from the current entities.",
     )
-    _add_common(generate)
+    _add_common(generate, suppress=True)
     generate.add_argument(
         "--check",
         action="store_true",
@@ -68,38 +68,42 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="show pending schema changes against existing migrations",
     )
-    _add_common(status)
+    _add_common(status, suppress=True)
     status.add_argument("--json", action="store_true", help="machine-readable output")
 
     init = subparsers.add_parser("init", help="write a pgrollgen.toml configuration file")
-    _add_common(init)
+    _add_common(init, suppress=True)
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
 
     models = subparsers.add_parser(
         "models",
         help="print the schema parsed from the JPA entities as JSON",
     )
-    _add_common(models)
+    _add_common(models, suppress=True)
 
     return parser
 
 
-def _add_common(parser: argparse.ArgumentParser) -> None:
+def _add_common(parser: argparse.ArgumentParser, *, suppress: bool = False) -> None:
+    default = argparse.SUPPRESS if suppress else None
     parser.add_argument(
         "--config",
         "-c",
         metavar="PATH",
+        default=default,
         help="configuration file (default: pgrollgen.toml or pyproject.toml)",
     )
     parser.add_argument(
         "--root",
         metavar="PATH",
+        default=default,
         help="project root (default: current directory or config directory)",
     )
     parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
+        default=argparse.SUPPRESS if suppress else False,
         help="show a traceback for unexpected errors",
     )
 
@@ -140,18 +144,26 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
     if args.config:
         path = Path(args.config).expanduser().resolve()
     else:
+        root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
         path = root / "pgrollgen.toml"
+    if path.suffix.lower() != ".toml":
+        raise ConfigError(
+            "pgrollgen init only writes TOML configuration; use a .toml path "
+            f"or create the {path.suffix or '(extensionless)'} file manually"
+        )
     if path.exists() and not args.force:
         raise ConfigError(f"{path} already exists; pass --force to overwrite it")
+    # When only --config was given, put migrations/ next to that config file.
+    root = Path(args.root).expanduser().resolve() if args.root else path.parent
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_default_config(), encoding="utf-8", newline="\n")
-    (root / "migrations").mkdir(exist_ok=True)
+    migrations_dir = root / "migrations"
+    migrations_dir.mkdir(parents=True, exist_ok=True)
     print(f"created {path}")
-    print(f"created {root / 'migrations'}")
+    print(f"created {migrations_dir}")
     print("Next: pgrollgen generate")
     return 0
 
@@ -179,7 +191,26 @@ def _cmd_generate(config: Config, args: argparse.Namespace) -> int:
             print_plan(plan, dry_run=True)
         return 1 if plan.files else 0
     if args.dry_run:
-        print_plan(plan, dry_run=True)
+        if args.json:
+            _print_json(
+                {
+                    "dryRun": True,
+                    "pending": plan.has_changes,
+                    "files": [
+                        {
+                            "version": item.version,
+                            "file": item.filename,
+                            "kind": item.kind,
+                            "content": item.content,
+                        }
+                        for item in plan.files
+                    ],
+                    "operations": summarize_operations(plan),
+                    "warnings": plan.warnings,
+                }
+            )
+        else:
+            print_plan(plan, dry_run=True)
         return 0
     written = write_plan(config, plan)
     if args.json:
@@ -196,20 +227,42 @@ def _cmd_generate(config: Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_status(config: Config, args: argparse.Namespace) -> int:
-    files, scan_warnings = scan_migrations(config)
-    extraction = extract_schema(config)
-    warnings = list(scan_warnings) + list(extraction.warnings)
-    last_version = files[-1].version if files else None
-    proposed_next = next_version(config, files)
+    files: list = []
+    scan_warnings: list[str] = []
+    extraction = None
+    plan = None
     pending: list[str] = []
+    warnings: list[str] = []
     error: str | None = None
+    scan_error: Exception | None = None
 
     try:
-        plan = build_plan(config)
-        pending = summarize_operations(plan)
+        files, scan_warnings = scan_migrations(config)
+        extraction = extract_schema(config)
+        plan = build_plan(
+            config,
+            files=files,
+            extraction=extraction,
+            extra_warnings=scan_warnings,
+        )
         warnings = plan.warnings
-    except (GenerationError, MigrationError) as exc:
+        pending = summarize_operations(plan)
+    except (ConfigError, GenerationError, MigrationError, SourceError) as exc:
         error = str(exc)
+        warnings = list(scan_warnings)
+        if extraction is not None:
+            warnings.extend(extraction.warnings)
+        else:
+            scan_error = exc
+
+    # Preserve the historical text-mode behaviour: scan/extract failures go to
+    # stderr with exit code 2, while --json always emits a structured document.
+    if scan_error is not None and not args.json:
+        raise scan_error
+
+    last_version = files[-1].version if files else None
+    proposed_next = next_version(config, files)
+    next_label = _next_migration_label(config, proposed_next)
 
     if args.json:
         _print_json(
@@ -220,8 +273,9 @@ def _cmd_status(config: Config, args: argparse.Namespace) -> int:
                 "existingMigrations": len(files),
                 "lastVersion": last_version,
                 "nextVersion": proposed_next,
-                "tables": len(extraction.schema.tables),
-                "sequences": len(extraction.schema.sequences),
+                "nextFile": next_label,
+                "tables": len(extraction.schema.tables) if extraction else 0,
+                "sequences": len(extraction.schema.sequences) if extraction else 0,
                 "pending": pending,
                 "error": error,
                 "warnings": warnings,
@@ -233,12 +287,13 @@ def _cmd_status(config: Config, args: argparse.Namespace) -> int:
     print(f"config:      {config.config_path or '(defaults)'}")
     print(
         f"source:      {len(config.source_paths())} root(s), "
-        f"{len(extraction.schema.tables)} entit{'y' if len(extraction.schema.tables) == 1 else 'ies'}, "
-        f"{len(extraction.schema.sequences)} sequence(s)"
+        f"{len(extraction.schema.tables) if extraction else 0} "
+        f"entit{'y' if extraction and len(extraction.schema.tables) == 1 else 'ies'}, "
+        f"{len(extraction.schema.sequences) if extraction else 0} sequence(s)"
     )
     print(
         f"migrations:  {config.migrations_dir} "
-        f"({len(files)} existing, next V{proposed_next:03d})"
+        f"({len(files)} existing, next {next_label})"
     )
     if error:
         print(f"error:       {error}")
@@ -251,6 +306,14 @@ def _cmd_status(config: Config, args: argparse.Namespace) -> int:
     for warning in warnings:
         print(f"warning:     {warning}")
     return 2 if error else 0
+
+
+def _next_migration_label(config: Config, version: int) -> str:
+    default = "V{version:03d}__{name}.yaml"
+    if config.migrations.filename == default:
+        return f"V{version:03d}"
+    filename = render_filename(config, version, "migration")
+    return Path(filename).stem
 
 
 def _cmd_models(config: Config, args: argparse.Namespace) -> int:

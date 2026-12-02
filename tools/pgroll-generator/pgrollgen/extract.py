@@ -65,6 +65,8 @@ class JpaExtractor:
         )
         self.types = types or []
         self.type_index: dict[str, JavaType] = {}
+        self._simple_index: dict[str, JavaType] = {}
+        self._all_types: list[JavaType] = []
         for type_ in self.types:
             self._index_type(type_)
         self.mapper = TypeMapper(
@@ -86,17 +88,32 @@ class JpaExtractor:
     # -- type index ---------------------------------------------------------
 
     def _index_type(self, type_: JavaType) -> None:
-        self.type_index.setdefault(type_.name, type_)
+        self._all_types.append(type_)
+        # Qualified names (package + enclosing classes) are the primary key so
+        # a DTO cannot overwrite an @Entity with the same simple name, and two
+        # nested classes with the same name in different entities do not clash.
+        self.type_index.setdefault(type_.qualified_name, type_)
+        existing = self._simple_index.get(type_.name)
+        if existing is None or (_has(type_, "Entity") and not _has(existing, "Entity")):
+            self._simple_index[type_.name] = type_
         for inner in type_.inner:
             self._index_type(inner)
 
     def _find_type(self, name: str) -> JavaType | None:
-        name = _simple_type_name(name)
-        if name in self.type_index:
-            return self.type_index[name]
+        raw = name.strip().rstrip("?").strip()
+        if raw in self.type_index:
+            return self.type_index[raw]
+        if "." in raw:
+            suffix = "." + raw
+            for candidate, type_ in self.type_index.items():
+                if candidate.endswith(suffix):
+                    return type_
+        simple = _simple_type_name(raw)
+        if simple in self._simple_index:
+            return self._simple_index[simple]
         # Fall back to a case-insensitive lookup for odd source layouts.
-        lowered = name.lower()
-        for candidate, type_ in self.type_index.items():
+        lowered = simple.lower()
+        for candidate, type_ in self._simple_index.items():
             if candidate.lower() == lowered:
                 return type_
         return None
@@ -305,29 +322,55 @@ class JpaExtractor:
 
     # -- field collection ---------------------------------------------------
 
-    def _all_fields(self, entity: JavaType, seen: set[str] | None = None) -> Iterable[JavaField]:
+    def _all_fields(self, entity: JavaType, seen: set[str] | None = None) -> list[JavaField]:
         seen = seen or set()
         if entity.name in seen:
-            return
+            return []
         seen.add(entity.name)
+        fields: dict[str, JavaField] = {}
         for supertype_name in entity.supertypes:
             supertype = self._find_type(supertype_name)
             if supertype is None:
                 continue
             if _has(supertype, "MappedSuperclass") or _has(supertype, "Entity"):
-                yield from self._all_fields(supertype, seen)
-        yield from entity.fields
+                for field in self._all_fields(supertype, seen):
+                    fields[field.name] = field
+        # Subclass fields override superclass fields with the same name while
+        # keeping the inherited ordering.
+        for field in entity.fields:
+            fields[field.name] = field
+        return list(fields.values())
+
+    def _relevant_types(self, entity: JavaType) -> list[JavaType]:
+        types: list[JavaType] = []
+        seen: set[str] = set()
+
+        def visit(type_: JavaType) -> None:
+            if type_.name in seen:
+                return
+            seen.add(type_.name)
+            types.append(type_)
+            for supertype_name in type_.supertypes:
+                supertype = self._find_type(supertype_name)
+                if supertype is not None and (
+                    _has(supertype, "MappedSuperclass") or _has(supertype, "Entity")
+                ):
+                    visit(supertype)
+
+        visit(entity)
+        return types
 
     def _merged_annotations(self, entity: JavaType, field: JavaField) -> list[Annotation]:
         annotations = list(field.annotations)
         existing = {annotation.simple_name for annotation in annotations}
-        for method in entity.methods:
-            if not _is_getter_for(method, field.name):
-                continue
-            for annotation in method.annotations:
-                if annotation.simple_name not in existing:
-                    annotations.append(annotation)
-                    existing.add(annotation.simple_name)
+        for type_ in self._relevant_types(entity):
+            for method in type_.methods:
+                if not _is_getter_for(method, field.name):
+                    continue
+                for annotation in method.annotations:
+                    if annotation.simple_name not in existing:
+                        annotations.append(annotation)
+                        existing.add(annotation.simple_name)
         return annotations
 
     def _embedded_columns(
@@ -339,14 +382,19 @@ class JpaExtractor:
         prefix: str,
         annotations: list[Annotation],
         inherited_nullable: bool | None,
+        inherited_overrides: dict[str, list[Annotation]] | None = None,
     ) -> list[Column]:
-        overrides = _attribute_overrides(annotations)
+        overrides = dict(inherited_overrides or {})
+        overrides.update(_attribute_overrides(annotations))
         columns: list[Column] = []
         for field in self._all_fields(embedded):
             nested_annotations = self._merged_annotations(embedded, field)
             if _skip_field(field, nested_annotations):
                 continue
             nested_prefix = f"{prefix}.{field.name}"
+            field_nullable = _combine_nullable(
+                _kotlin_nullable(field), inherited_nullable
+            )
             if _has_annotation(nested_annotations, "Embedded"):
                 nested_type = self._find_type(field.type)
                 if nested_type is None:
@@ -361,11 +409,18 @@ class JpaExtractor:
                         nested_type,
                         prefix=nested_prefix,
                         annotations=nested_annotations,
-                        inherited_nullable=_kotlin_nullable(field),
+                        inherited_nullable=field_nullable,
+                        inherited_overrides=overrides,
                     )
                 )
                 continue
-            override = overrides.get(field.name)
+            relative_prefix = nested_prefix.split(".", 1)[-1]
+            override = (
+                overrides.get(nested_prefix)
+                or overrides.get(relative_prefix)
+                or overrides.get(field.name)
+                or overrides.get(nested_prefix.rsplit(".", 1)[-1])
+            )
             column = self._basic_column(
                 table,
                 entity,
@@ -374,7 +429,7 @@ class JpaExtractor:
                 override + nested_annotations if override else nested_annotations,
                 source_field=field.name,
                 entity_field_name=nested_prefix,
-                inherited_nullable=_kotlin_nullable(field),
+                inherited_nullable=field_nullable,
             )
             columns.append(column)
         return columns
@@ -418,9 +473,9 @@ class JpaExtractor:
             else None
         )
         jdbc_code = _jdbc_code(annotations)
-        is_enum = (
-            _simple_type_name(java_type) in self.type_index
-            and self.type_index[_simple_type_name(java_type)].kind == "enum"
+        is_enum = _has_annotation(annotations, "Enumerated") or (
+            _simple_type_name(java_type) in self._simple_index
+            and self._simple_index[_simple_type_name(java_type)].kind == "enum"
         )
         lob = _has_annotation(annotations, "Lob")
         array = _simple_type_name(java_type).endswith("[]")
@@ -542,6 +597,11 @@ class JpaExtractor:
             )
         if strategy == "NONE":
             return
+        if strategy == "AUTO" and column.sql_type.lower() == "uuid":
+            # Hibernate's AUTO strategy uses UUID generation for UUID ids
+            # rather than a database sequence.
+            column.sql_type = "uuid"
+            return
         if strategy == "UUID":
             column.sql_type = column.sql_type if column.sql_type.lower() == "uuid" else "uuid"
             return
@@ -573,8 +633,12 @@ class JpaExtractor:
         initial_value = self.config.sequences.initial_value
         explicit_sequence = False
         if sequence_generator is not None:
-            allocation_size = _int(sequence_generator.get("allocationSize")) or allocation_size
-            initial_value = _int(sequence_generator.get("initialValue")) or initial_value
+            configured_allocation = _int(sequence_generator.get("allocationSize"))
+            if configured_allocation is not None:
+                allocation_size = configured_allocation
+            configured_initial = _int(sequence_generator.get("initialValue"))
+            if configured_initial is not None:
+                initial_value = configured_initial
             sequence_name = _string(sequence_generator.get("sequenceName"))
             if sequence_name:
                 explicit_sequence = True
@@ -939,6 +1003,7 @@ class JpaExtractor:
             column_list = _string(index.get("columnList")) or ""
             columns: list[str] = []
             unsupported = False
+            unresolved = False
             for raw in column_list.split(","):
                 raw = raw.strip()
                 if not raw:
@@ -949,16 +1014,25 @@ class JpaExtractor:
                     if any(char in raw for char in "()"):
                         unsupported = True
                     else:
+                        unresolved = True
                         self.warnings.append(
                             f"{entity.name}: index {index.get('name')!r} references "
                             f"unknown column {raw!r}"
                         )
                     continue
                 columns.append(physical)
-            if unsupported or not columns:
+            if unsupported or unresolved or not columns:
+                if unsupported:
+                    reason = "expression index is not generated; create it with a raw SQL migration"
+                elif unresolved:
+                    reason = (
+                        "references an unknown column and is skipped rather than emitting "
+                        "a partial index"
+                    )
+                else:
+                    reason = "has no resolvable columns and is skipped"
                 self.warnings.append(
-                    f"{entity.name}: expression index {column_list!r} is not generated; "
-                    "create it with a raw SQL migration"
+                    f"{entity.name}: index {column_list!r} {reason}"
                 )
                 continue
             name = _string(index.get("name")) or render_pattern(
@@ -985,10 +1059,6 @@ class JpaExtractor:
         for column in table.columns:
             if column.name == physical:
                 return column.name
-        # Column names in @Index/@UniqueConstraint are logical names.
-        candidate = self.naming.column(logical_name, explicit=False)
-        if any(column.name == candidate for column in table.columns):
-            return candidate
         return None
 
 
@@ -1086,6 +1156,16 @@ def _kotlin_nullable(field: JavaField) -> bool | None:
     return None
 
 
+def _combine_nullable(
+    child: bool | None, inherited: bool | None
+) -> bool | None:
+    """A nested field's own nullability wins over its enclosing @Embedded."""
+
+    if child is not None:
+        return child
+    return inherited
+
+
 def _is_primitive(java_type: str) -> bool:
     base = _base_java_type(java_type)
     return base in {"byte", "short", "int", "long", "float", "double", "boolean", "char"}
@@ -1109,6 +1189,8 @@ def _skip_field(field: JavaField, annotations: list[Annotation]) -> bool:
 
 
 def _is_getter_for(method: JavaMethod, field_name: str) -> bool:
+    if method.parameters:
+        return False
     if method.name.startswith("get") and len(method.name) > 3:
         candidate = method.name[3].lower() + method.name[4:]
     elif method.name.startswith("is") and len(method.name) > 2:

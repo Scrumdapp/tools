@@ -44,6 +44,16 @@ def _emit(value: Any, indent: int, lines: list[str]) -> None:
     lines.append(" " * indent + _scalar(value))
 
 
+def _can_use_block_scalar(value: str) -> bool:
+    """Block scalars are used for multi-line text that survives normalization."""
+
+    if "\n" not in value or "\r" in value:
+        return False
+    return not any(
+        ord(char) < 0x20 and char not in "\n\t" for char in value
+    )
+
+
 def _emit_mapping_entry(key: str, value: Any, indent: int, lines: list[str]) -> None:
     prefix = " " * indent + f"{_key(key)}:"
     if isinstance(value, dict):
@@ -60,15 +70,43 @@ def _emit_mapping_entry(key: str, value: Any, indent: int, lines: list[str]) -> 
             lines.append(prefix)
             _emit(value, indent + 2, lines)
         return
-    if isinstance(value, str) and "\n" in value:
-        lines.append(prefix + " |")
-        for line in value.splitlines():
+    if isinstance(value, str) and _can_use_block_scalar(value):
+        header, content_lines = _block_scalar(value)
+        lines.append(prefix + " " + header)
+        for line in content_lines:
             lines.append(" " * (indent + 2) + line)
-        if not value.endswith("\n"):
-            # `|` preserves a trailing newline; SQL statements don't need one.
-            pass
         return
     lines.append(prefix + " " + _scalar(value))
+
+
+def _block_scalar(value: str) -> tuple[str, list[str]]:
+    """Return the YAML block-scalar header and its content lines.
+
+    Chooses a chomping indicator that preserves the exact number of trailing
+    newlines and an explicit indentation indicator when the first non-empty
+    line starts with a space, so leading whitespace survives a round trip.
+    """
+
+    trailing = len(value) - len(value.rstrip("\n"))
+    if trailing == 0:
+        chomp = "-"
+    elif trailing == 1:
+        chomp = ""
+    else:
+        chomp = "+"
+
+    # `split("\n")` (not `splitlines()`) keeps `\r` and Unicode separators as
+    # literal characters instead of silently turning them into `\n`.
+    content_lines = value.split("\n")
+    if value.endswith("\n"):
+        # The final element is the split artefact from the terminating newline,
+        # not an extra blank line.
+        content_lines = content_lines[:-1]
+    first_non_empty = next(
+        (line for line in content_lines if line.strip()), ""
+    )
+    indent_indicator = "2" if first_non_empty.startswith(" ") else ""
+    return f"|{indent_indicator}{chomp}", content_lines
 
 
 def _emit_list_item(value: Any, indent: int, lines: list[str]) -> None:
@@ -91,9 +129,10 @@ def _emit_list_item(value: Any, indent: int, lines: list[str]) -> None:
             else:
                 lines.append(first_prefix)
                 _emit(first_value, indent + 4, lines)
-        elif isinstance(first_value, str) and "\n" in first_value:
-            lines.append(first_prefix + " |")
-            for line in first_value.splitlines():
+        elif isinstance(first_value, str) and _can_use_block_scalar(first_value):
+            header, content_lines = _block_scalar(first_value)
+            lines.append(first_prefix + " " + header)
+            for line in content_lines:
                 lines.append(" " * (indent + 4) + line)
         else:
             lines.append(first_prefix + " " + _scalar(first_value))
@@ -108,8 +147,12 @@ def _emit_list_item(value: Any, indent: int, lines: list[str]) -> None:
 
 
 def _key(value: str) -> str:
-    # pgroll keys are all plain identifiers; keep them bare for readability.
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+    # pgroll keys are all plain identifiers; keep them bare for readability,
+    # but quote YAML reserved words (true, null, on, ...) so they stay strings.
+    if (
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)
+        and value.lower() not in _RESERVED
+    ):
         return value
     return _quote(value)
 
@@ -145,19 +188,63 @@ def _is_plain_safe(value: str) -> bool:
         return False
     if ": " in value or " #" in value or value.endswith(":"):
         return False
+    # Non-printable control characters must always be quoted/escaped.
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        return False
     # Numbers and dates are safer quoted; pgroll expects strings anyway.
     if re.fullmatch(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?", value):
+        return False
+    if re.fullmatch(r"[-+]?0[xX][0-9a-fA-F_]+", value):
+        return False
+    if re.fullmatch(r"[-+]?0[oO][0-7_]+", value):
+        return False
+    if re.fullmatch(r"[-+]?0[bB][01_]+", value):
+        return False
+    if re.fullmatch(r"[-+]?\d[\d_]*", value):
+        return False
+    if re.fullmatch(r"[-+]?\.(?:inf|Inf|INF|nan|NaN|NAN)", value):
         return False
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}([T ].*)?", value):
         return False
     return True
 
 
+def _escape_double(value: str) -> str:
+    escapes = {
+        "\\": "\\\\",
+        '"': '\\"',
+        "\0": "\\0",
+        "\a": "\\a",
+        "\b": "\\b",
+        "\t": "\\t",
+        "\n": "\\n",
+        "\v": "\\v",
+        "\f": "\\f",
+        "\r": "\\r",
+        "\x1b": "\\e",
+    }
+    out: list[str] = []
+    for char in value:
+        if char in escapes:
+            out.append(escapes[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append(f"\\x{ord(char):02x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
 def _quote(value: str) -> str:
+    # Values containing line breaks, tabs or control characters must use YAML
+    # double quotes (single quotes cannot represent them safely).
+    if any(
+        char in value for char in "\n\r\t\0"
+    ) or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        return '"' + _escape_double(value) + '"'
     # Prefer double quotes when the value contains single quotes (common in SQL
     # literals) and double quotes are absent; this keeps `up: "''"` readable.
     if "'" in value and '"' not in value and "\\" not in value:
-        return '"' + value.replace("\n", "\\n") + '"'
+        return '"' + _escape_double(value) + '"'
     return "'" + value.replace("'", "''") + "'"
 
 
@@ -171,7 +258,7 @@ _HEX_RE = re.compile(r"^0x[0-9a-fA-F]+$")
 _FLOAT_RE = re.compile(
     r"^[-+]?(?:(?:\.[0-9]+|[0-9]+\.[0-9]*)(?:[eE][-+]?[0-9]+)?|[0-9]+[eE][-+]?[0-9]+)$"
 )
-_BLOCK_HEADER_RE = re.compile(r"^([|>])([+-]?[1-9]?|[1-9]?[+-]?)(?:\s*(#.*))?$")
+_BLOCK_HEADER_RE = re.compile(r"^([|>])([+-]?[1-9]?|[1-9]?[+-]?)\s*(#.*)?$")
 
 
 def load_yaml(text: str) -> Any:
@@ -206,7 +293,15 @@ class _YamlParser:
         if _is_doc_end(line):
             return None
         indent = _line_indent(line, self.index + 1)
-        return self._parse_block(indent)
+        value = self._parse_block(indent)
+        remaining = self._peek_significant()
+        if remaining is not None:
+            idx, _, raw = remaining
+            raise ValueError(
+                f"line {idx + 1}: unexpected content after the parsed document: "
+                f"{raw.strip()!r}"
+            )
+        return value
 
     def _skip_ignorable(self, *, allow_doc_start: bool = False) -> None:
         while self.index < len(self.lines):
@@ -216,6 +311,12 @@ class _YamlParser:
                 self.index += 1
                 continue
             if allow_doc_start and _is_doc_start(raw):
+                rest = raw[3:]
+                if rest.strip() and not rest.lstrip().startswith("#"):
+                    # `--- key: value` is a document marker plus inline content;
+                    # keep the content instead of silently discarding it.
+                    self.lines[self.index] = rest.lstrip(" \t")
+                    break
                 self.index += 1
                 continue
             break
@@ -270,7 +371,7 @@ class _YamlParser:
                 else:
                     items.append(None)
                 continue
-            spaces = len(after_dash) - len(after_dash.lstrip(" "))
+            spaces = len(after_dash) - len(after_dash.lstrip(" \t"))
             item_indent = indent + 1 + spaces
             item_content = after_dash[spaces:]
             items.append(self._parse_sequence_item(item_content, item_indent, indent))
@@ -290,7 +391,7 @@ class _YamlParser:
                 else:
                     nested_items.append(None)
             else:
-                spaces = len(nested_after) - len(nested_after.lstrip(" "))
+                spaces = len(nested_after) - len(nested_after.lstrip(" \t"))
                 nested_items.append(
                     self._parse_sequence_item(
                         nested_after[spaces:], item_indent + 1 + spaces, item_indent
@@ -310,7 +411,7 @@ class _YamlParser:
         if colon is not None:
             mapping: dict[Any, Any] = {}
             key, val = self._parse_mapping_entry_from_content(
-                content, colon, item_indent, parent_indent=dash_indent
+                content, colon, item_indent, parent_indent=item_indent
             )
             mapping[key] = val
             self._parse_mapping_into(mapping, item_indent)
@@ -356,7 +457,7 @@ class _YamlParser:
     ) -> tuple[Any, Any]:
         raw_key = content[:colon].strip()
         key = _parse_scalar_token(raw_key, self.index)
-        rest = content[colon + 1 :].lstrip(" ")
+        rest = content[colon + 1 :].lstrip(" \t")
         if not rest or rest.startswith("#"):
             next_peek = self._peek_significant()
             if next_peek is None:
@@ -377,7 +478,7 @@ class _YamlParser:
     ) -> Any:
         if consume_line:
             self.index += 1
-        stripped = content.lstrip(" ")
+        stripped = content.lstrip(" \t")
         if not stripped or stripped.startswith("#"):
             return None
         block_match = _BLOCK_HEADER_RE.match(stripped)
@@ -431,13 +532,15 @@ class _YamlParser:
                 collected.append((True, raw))
                 self.index += 1
                 continue
-            indent = _line_indent(raw, self.index + 1)
+            indent = _count_leading_spaces(raw)
             if content_indent is None:
                 if indent <= parent_indent:
                     break
                 content_indent = indent
             if indent < content_indent:
                 break
+            # `raw[content_indent:]` may legitimately start with a tab: only the
+            # required indentation spaces are structural.
             collected.append((False, raw[content_indent:]))
             self.index += 1
 
@@ -788,6 +891,18 @@ def _line_indent(line: str, lineno: int) -> int:
     return indent
 
 
+def _count_leading_spaces(line: str) -> int:
+    """Count indentation spaces without treating a later tab as indentation."""
+
+    indent = 0
+    for ch in line:
+        if ch == " ":
+            indent += 1
+        else:
+            break
+    return indent
+
+
 def _is_doc_start(line: str) -> bool:
     if not line.startswith("---"):
         return False
@@ -813,8 +928,10 @@ def _find_mapping_colon(content: str) -> int | None:
         return None
     if content[0] in "[{":
         return None
-    quote: str | None = None
-    i = 0
+    # Quotes are only special at the very start of a scalar.  An apostrophe in
+    # an unquoted plain scalar (`don't`) must not start quote mode.
+    quote: str | None = content[0] if content[0] in "'\"" else None
+    i = 1 if quote else 0
     n = len(content)
     while i < n:
         ch = content[i]
@@ -833,9 +950,7 @@ def _find_mapping_colon(content: str) -> int | None:
                     quote = None
             i += 1
             continue
-        if ch in "'\"":
-            quote = ch
-        elif ch == "#" and (i == 0 or content[i - 1] in " \t"):
+        if ch == "#" and (i == 0 or content[i - 1] in " \t"):
             return None
         elif ch == ":":
             if i + 1 == n or content[i + 1] in " \t":
@@ -845,9 +960,13 @@ def _find_mapping_colon(content: str) -> int | None:
 
 
 def _strip_inline_comment(text: str) -> str:
-    quote: str | None = None
-    i = 0
     n = len(text)
+    start = 0
+    while start < n and text[start] in " \t":
+        start += 1
+    # As with mapping keys, quotes are only special at the start of the scalar.
+    quote: str | None = text[start] if start < n and text[start] in "'\"" else None
+    i = start + 1 if quote else 0
     while i < n:
         ch = text[i]
         if quote:
@@ -865,9 +984,7 @@ def _strip_inline_comment(text: str) -> str:
                     quote = None
             i += 1
             continue
-        if ch in "'\"":
-            quote = ch
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
+        if ch == "#" and (i == 0 or text[i - 1] in " \t"):
             return text[:i]
         i += 1
     return text

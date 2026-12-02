@@ -99,6 +99,60 @@ class TypeMapperTests(unittest.TestCase):
         self.assertEqual(mapper.map("com.example.Money"), "numeric(19,4)")
 
 
+class RegressionTypeTests(unittest.TestCase):
+    def test_kotlin_arrays_time_aliases_and_jdbc_array(self):
+        mapper = TypeMapper()
+        cases = {
+            "ByteArray": "bytea",
+            "IntArray": "integer[]",
+            "LongArray": "bigint[]",
+            "ShortArray": "smallint[]",
+            "FloatArray": "real[]",
+            "DoubleArray": "double precision[]",
+            "BooleanArray": "boolean[]",
+            "CharArray": "char(1)[]",
+            "Array<String>": "varchar(255)[]",
+            "Time": "time(6)",
+            "Timestamp": "timestamp(6)",
+        }
+        for java_type, expected in cases.items():
+            with self.subTest(java_type=java_type):
+                self.assertEqual(mapper.map(java_type), expected)
+        self.assertEqual(
+            mapper.map("List<String>", jdbc_code="ARRAY"), "varchar(255)[]"
+        )
+        self.assertEqual(
+            mapper.map("Array<Long>", jdbc_code="ARRAY"), "bigint[]"
+        )
+
+    def test_custom_generic_mapping_wins(self):
+        mapper = TypeMapper({"List<String>": "varchar(255)"})
+        self.assertEqual(mapper.map("List<String>"), "varchar(255)")
+
+    def test_default_values_order_and_aliases(self):
+        self.assertEqual(default_up_value("int[]"), "'{}'")
+        self.assertEqual(default_up_value("timestamp[]"), "'{}'")
+        self.assertEqual(default_up_value("time(6)"), "CURRENT_TIME")
+        self.assertEqual(default_up_value("int4"), "0")
+        self.assertEqual(default_up_value("float8"), "0")
+        self.assertEqual(default_up_value("decimal(19,4)"), "0")
+
+    def test_column_definition_identifiers_and_trailing_clauses(self):
+        parsed = parse_column_definition("varchar(20) not null unique")
+        self.assertEqual(parsed.sql_type, "varchar(20)")
+        self.assertIs(parsed.nullable, False)
+        self.assertIs(parsed.unique, True)
+
+        parsed = parse_column_definition("varchar(20) NULL")
+        self.assertEqual(parsed.sql_type, "varchar(20)")
+        self.assertIs(parsed.nullable, True)
+
+        # Underscores are identifier characters, not word boundaries.
+        parsed = parse_column_definition("my_not_null_type")
+        self.assertEqual(parsed.sql_type, "my_not_null_type")
+        self.assertIsNone(parsed.nullable)
+
+
 class DefaultValueTests(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(default_up_value("bigint"), "0")

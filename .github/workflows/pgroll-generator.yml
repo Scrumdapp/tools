@@ -1,14 +1,22 @@
 name: pgroll-generator CI
 
+permissions:
+  contents: read
+
 on:
   push:
+    branches: [main]
     paths:
       - "tools/pgroll-generator/**"
       - ".github/workflows/pgroll-generator.yml"
+      - "flake.nix"
+      - "flake.lock"
   pull_request:
     paths:
       - "tools/pgroll-generator/**"
       - ".github/workflows/pgroll-generator.yml"
+      - "flake.nix"
+      - "flake.lock"
   workflow_dispatch:
 
 defaults:
@@ -45,6 +53,11 @@ jobs:
         run: |
           python -m pgrollgen --version
           python -m pgrollgen generate --config examples/checkpoint-service/pgrollgen.toml --check
+
+      - name: Installed console script
+        run: |
+          pgrollgen --version
+          pgrollgen -c examples/checkpoint-service/pgrollgen.toml generate --check
 
   pgroll:
     name: pgroll integration (${{ matrix.fixture }})
@@ -84,6 +97,7 @@ jobs:
       - name: Download pgroll 0.16.3
         run: |
           curl -fsSL https://github.com/xataio/pgroll/releases/download/v0.16.3/pgroll.linux.amd64 -o /usr/local/bin/pgroll
+          echo "e86ccd704f7d99a0794a75a6c1d1095d30c8bc8c21a22b793914db8340bad182  /usr/local/bin/pgroll" | sha256sum -c -
           chmod +x /usr/local/bin/pgroll
           pgroll --version
 
@@ -108,3 +122,9 @@ jobs:
 
       - name: Build package and run tests as a Nix check
         run: nix build .#default .#checks.x86_64-linux.default -L
+
+      - name: Root flake check and build
+        working-directory: .
+        run: |
+          nix flake check
+          nix build .#pgroll-generator -L

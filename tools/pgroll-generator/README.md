@@ -66,7 +66,7 @@ and works on Windows, macOS and Linux.
 - **Portable**
   - pure Python paths (`pathlib`), LF output, Windows-safe file names
   - tested on Windows and Linux (see `../../.github/workflows/pgroll-generator.yml`)
-  - Nix flake with a buildable package and a devenv development shell
+  - Nix flake with a buildable package and a `nix develop` development shell
 
 ## Install
 
@@ -237,7 +237,7 @@ entity change cannot be merged without its migration.
 Hibernate 6 (Spring Boot 3+) creates one sequence per entity when no generator
 is specified:
 
-```yaml
+```java
 @Id
 @GeneratedValue(strategy = GenerationType.SEQUENCE)
 private Long id;
@@ -351,7 +351,7 @@ Defaults follow Hibernate 6 / PostgreSQL: `String → varchar(255)`,
 `Long → bigint`, `Integer → integer`, `BigDecimal → numeric(38,2)`,
 `LocalDate → date`, `LocalDateTime → timestamp(6)`,
 `Instant → timestamp(6) with time zone`, `UUID → uuid`, `byte[] → bytea`,
-`@Lob → oid`, `@Enumerated(STRING) → varchar`, `@Enumerated(ORDINAL) → smallint`,
+`@Lob → oid`, `@Enumerated(STRING) → varchar(255)`, `@Enumerated(ORDINAL) → smallint`,
 `@JdbcTypeCode(JSON) → jsonb`, and arrays as `<type>[]`.
 Add project types under `[types.mappings]`.
 
@@ -369,6 +369,8 @@ By default the generator is additive:
   migrations and emitted as `rename_table` / `rename_column`
 - `@Check` constraints added to existing tables use raw SQL with `NOT VALID`
   (new rows are checked; run `VALIDATE CONSTRAINT` when appropriate)
+- an edited or removed `@Check` is dropped with raw SQL before the new
+  expression is added (same-name constraints never collide)
 
 Review every generated migration before applying it, especially renames, type
 changes and drops.
@@ -410,8 +412,7 @@ pgrollgen/
 Nix entry points:
 
 ```text
-flake.nix          package, checks, apps, formatter, devenv shell
-devenv.nix         Python 3.12 + PyYAML dev environment and scripts
+flake.nix          package, checks, apps, formatter, `nix develop` shell
 .envrc             direnv activation
 ```
 
@@ -448,4 +449,4 @@ test on Linux. See `../../.github/workflows/pgroll-generator.yml`.
 
 ## License
 
-MIT. See `LICENSE`.
+GPL-3.0. See [`../../LICENSE`](../../LICENSE).

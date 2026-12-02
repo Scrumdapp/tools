@@ -117,8 +117,9 @@ def tokenize(text: str, *, kotlin: bool = False) -> list[Token]:
             value_chars = []
             while i < length and text[i] != '"':
                 if text[i] == "\\" and i + 1 < length:
-                    value_chars.append(_unescape(text[i : i + 2]))
-                    i += 2
+                    chunk, consumed = _escape_chunk(text, i)
+                    value_chars.append(_unescape(chunk))
+                    i += consumed
                     continue
                 if text[i] == "\n":
                     line += 1
@@ -133,8 +134,9 @@ def tokenize(text: str, *, kotlin: bool = False) -> list[Token]:
             value_chars = []
             while i < length and text[i] != "'":
                 if text[i] == "\\" and i + 1 < length:
-                    value_chars.append(_unescape(text[i : i + 2]))
-                    i += 2
+                    chunk, consumed = _escape_chunk(text, i)
+                    value_chars.append(_unescape(chunk))
+                    i += consumed
                     continue
                 value_chars.append(text[i])
                 i += 1
@@ -191,6 +193,16 @@ def tokenize(text: str, *, kotlin: bool = False) -> list[Token]:
     return tokens
 
 
+def _escape_chunk(text: str, index: int) -> tuple[str, int]:
+    """Return (escape sequence, consumed chars) at *index* (a backslash)."""
+
+    if index + 1 >= len(text):
+        return "\\", 1
+    if text[index + 1] == "u" and index + 5 < len(text):
+        return text[index : index + 6], 6
+    return text[index : index + 2], 2
+
+
 def _unescape(raw: str) -> str:
     mapping = {
         "\\n": "\n",
@@ -244,13 +256,17 @@ class Annotation:
         return self.name.rsplit(".", 1)[-1]
 
     def has(self, key: str) -> bool:
-        return key in self.values or bool(self.positional)
+        return key in self.values or (key == "value" and bool(self.positional))
 
     def get(self, key: str, default: Any = None) -> Any:
         if key in self.values:
             return self.values[key]
-        if default is None and len(self.positional) == 1 and not self.values:
-            return self.positional[0]
+        if key == "value":
+            if len(self.positional) == 1:
+                return self.positional[0]
+            if len(self.positional) > 1:
+                # Kotlin vararg annotations: @AttributeOverrides(A(...), B(...))
+                return list(self.positional)
         return default
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
@@ -291,6 +307,18 @@ class JavaType:
     constructor_params: list[JavaField] = dc_field(default_factory=list)
     line: int = 0
     source: str | None = None
+    package: str | None = None
+    outer: str | None = None
+
+    @property
+    def qualified_name(self) -> str:
+        parts: list[str] = []
+        if self.package:
+            parts.append(self.package)
+        if self.outer:
+            parts.append(self.outer)
+        parts.append(self.name)
+        return ".".join(part for part in parts if part)
 
 
 JAVA_MODIFIERS = {
@@ -323,7 +351,6 @@ KOTLIN_MODIFIERS = {
     "data",
     "inline",
     "value",
-    "companion",
     "override",
     "lateinit",
     "const",
@@ -351,6 +378,8 @@ class SourceParser:
         if not kotlin:
             self.tokens = [t for t in self.tokens if t.kind != "NEWLINE"]
         self.i = 0
+        self.package: str | None = None
+        self._type_path: list[str] = []
 
     # -- token helpers ------------------------------------------------------
 
@@ -402,7 +431,15 @@ class SourceParser:
                 self.skip_newlines()
             token = self.current()
             if token.value == "@":
-                annotations.append(self._parse_annotation())
+                annotations.extend(self._parse_annotation_list())
+                continue
+            if not self.kotlin and (
+                token.value == "non"
+                and self.token_at(1).value == "-"
+                and self.token_at(2).value == "sealed"
+            ):
+                modifiers.add("non-sealed")
+                self.i += 3
                 continue
             if token.kind == "IDENT" and (
                 token.value in (KOTLIN_MODIFIERS if self.kotlin else JAVA_MODIFIERS)
@@ -416,16 +453,52 @@ class SourceParser:
     # -- annotation parsing -------------------------------------------------
 
     def _parse_annotation(self) -> Annotation:
+        annotations = self._parse_annotation_list()
+        if not annotations:
+            raise SyntaxError(f"{self._where()}: expected an annotation")
+        return annotations[0]
+
+    def _parse_annotation_list(self) -> list[Annotation]:
+        """Parse one annotation or a Kotlin grouped use-site annotation.
+
+        ``@field:[Id Column(name = "x")]`` expands to two annotations that both
+        carry ``use_site = "field"``.
+        """
+
         line = self.current().line
         self.expect("@")
         use_site: str | None = None
-        if (
-            self.current().kind == "IDENT"
-            and self.token_at(1).value == ":"
-            and self.token_at(2).kind != "SYMBOL"
-        ):
-            use_site = self.current().value
-            self.i += 2
+        if self.current().kind == "IDENT" and self.token_at(1).value == ":":
+            use_site = self.advance().value
+            self.expect(":")
+            if self.current().value == "[":
+                self.i += 1
+                grouped: list[Annotation] = []
+                while True:
+                    self.skip_newlines()
+                    if self.current().value == "]":
+                        self.i += 1
+                        break
+                    if self.current().kind == "EOF":
+                        raise SyntaxError(
+                            f"{self._where()}: unterminated grouped annotation"
+                        )
+                    if self.current().value == "@":
+                        self.i += 1
+                    if self.current().kind == "IDENT":
+                        grouped.append(
+                            self._parse_annotation_after_at(use_site)
+                        )
+                        continue
+                    self.i += 1
+                return grouped
+        return [self._parse_annotation_after_at(use_site, line=line)]
+
+    def _parse_annotation_after_at(
+        self, use_site: str | None, *, line: int | None = None
+    ) -> Annotation:
+        if line is None:
+            line = self.current().line
         name = self._parse_qualified_name()
         values: dict[str, Any] = {}
         positional: list[Any] = []
@@ -502,7 +575,14 @@ class SourceParser:
             return -_parse_number(self.advance().value)
         if token.kind == "STRING":
             self.i += 1
-            return token.value
+            parts = [token.value]
+            while (
+                self.current().value == "+"
+                and self.token_at(1).kind in {"STRING", "CHAR"}
+            ):
+                self.i += 1
+                parts.append(self.advance().value)
+            return "".join(parts)
         if token.kind == "CHAR":
             self.i += 1
             return token.value
@@ -517,6 +597,12 @@ class SourceParser:
                 return False
             if text == "null":
                 return None
+            simple_name = text.rsplit(".", 1)[-1]
+            if self.current().value == "<" and simple_name in {
+                "arrayOf",
+                "arrayOfNulls",
+            }:
+                self._skip_angle()
             if self.current().value == "." and self.token_at(1).value == "class":
                 self.i += 2
                 return ClassRef(text)
@@ -525,8 +611,14 @@ class SourceParser:
                 return ClassRef(text)
             if self.current().value == "(":
                 values, positional = self._parse_arguments()
-                simple = text.rsplit(".", 1)[-1]
-                if simple in {"arrayOf", "listOf", "setOf", "mutableListOf", "mutableSetOf"}:
+                if simple_name in {
+                    "arrayOf",
+                    "arrayOfNulls",
+                    "listOf",
+                    "setOf",
+                    "mutableListOf",
+                    "mutableSetOf",
+                }:
                     result: list[Any] = []
                     result.extend(positional)
                     return result
@@ -648,7 +740,11 @@ class SourceParser:
             token = self.current()
             if token.value in {"class", "interface", "enum", "record"}:
                 types.append(self._parse_java_type(annotations, modifiers))
-            elif token.value in {"package", "import"}:
+            elif token.value == "package":
+                self.i += 1
+                self.package = self._parse_qualified_name()
+                self._skip_to_semicolon()
+            elif token.value in {"import"}:
                 self._skip_to_semicolon()
             else:
                 self.i += 1
@@ -662,21 +758,27 @@ class SourceParser:
         name = self.advance().value
         if self.current().value == "<":
             self._skip_angle()
+        record_fields: list[JavaField] = []
+        if kind == "record" and self.current().value == "(":
+            self.i += 1
+            record_fields = self._parse_java_parameters()
         supertypes: list[str] = []
         while self.current().value in {"extends", "implements", "permits"}:
             self.i += 1
             while True:
-                if self.current().value == "<":
-                    self._skip_angle()
                 if self.current().kind == "IDENT":
                     supertypes.append(self._parse_qualified_name())
+                    # Generics are skipped *after* the qualified name.
+                    if self.current().value == "<":
+                        self._skip_angle()
                 if self.current().value == ",":
                     self.i += 1
                     continue
                 break
 
+        outer = ".".join(self._type_path) if self._type_path else None
         body_index = self._find_type_body()
-        fields: list[JavaField] = []
+        fields: list[JavaField] = list(record_fields)
         methods: list[JavaMethod] = []
         inner: list[JavaType] = []
         if body_index is not None:
@@ -685,7 +787,11 @@ class SourceParser:
             # Reparse the body to collect members.
             self.i = body_index
             self.expect("{")
-            self._parse_java_body(fields, methods, inner)
+            self._type_path.append(name)
+            try:
+                self._parse_java_body(fields, methods, inner)
+            finally:
+                self._type_path.pop()
         return JavaType(
             kind=kind,
             name=name,
@@ -697,6 +803,8 @@ class SourceParser:
             inner=inner,
             line=line,
             source=self.source,
+            package=self.package,
+            outer=outer,
         )
 
     def _parse_java_body(
@@ -755,7 +863,10 @@ class SourceParser:
                 self.i += 1  # (
                 params = self._parse_java_parameters()
                 # Skip throws and any other clause until body / semicolon.
-                while self.current().value not in {"{", ";", "}"}:
+                while (
+                    self.current().value not in {"{", ";", "}"}
+                    and self.current().kind != "EOF"
+                ):
                     self.i += 1
                 if self.current().value == "{":
                     self._skip_block()
@@ -775,14 +886,22 @@ class SourceParser:
                     )
                 continue
 
-            if stop in {"=", ";"}:
+            if stop == "eof":
+                return
+
+            if stop == "=":
+                declaration = list(header) + self._collect_java_initializer_tokens()
+                fields.extend(
+                    _parse_java_field_declaration(
+                        declaration, annotations, modifiers
+                    )
+                )
+                continue
+
+            if stop == ";":
                 parsed_fields = _parse_java_field_header(header, annotations, modifiers)
                 fields.extend(parsed_fields)
-                if stop == "=":
-                    self.i += 1
-                    self._skip_java_initializer()
-                if self.current().value == ";":
-                    self.i += 1
+                self.i += 1
                 continue
 
             # Unexpected token; make progress.
@@ -831,10 +950,38 @@ class SourceParser:
                 return
             self.i += 1
 
+    def _collect_java_initializer_tokens(self) -> list[Token]:
+        """Collect `= ...` through the terminating `;` for a field declaration."""
+
+        tokens: list[Token] = []
+        depth = 0
+        while True:
+            token = self.current()
+            if token.kind == "EOF":
+                return tokens
+            value = token.value
+            if value in {"(", "{", "[", "<"}:
+                depth += 1
+            elif value in {")", "}", "]", ">"}:
+                if depth == 0 and value == "}":
+                    return tokens
+                depth = max(0, depth - 1)
+            elif value == ";" and depth == 0:
+                self.i += 1
+                return tokens
+            tokens.append(token)
+            self.i += 1
+
     def _skip_to_semicolon(self) -> None:
         while self.current().kind != "EOF" and self.current().value != ";":
             self.i += 1
         if self.current().value == ";":
+            self.i += 1
+
+    def _skip_to_newline(self) -> None:
+        while self.current().kind not in {"EOF", "NEWLINE"}:
+            self.i += 1
+        if self.current().kind == "NEWLINE":
             self.i += 1
 
     def _skip_angle(self) -> None:
@@ -848,6 +995,14 @@ class SourceParser:
             self.skip_newlines()
             annotations, modifiers = self._collect_prefix()
             token = self.current()
+            if token.value == "package":
+                self.i += 1
+                self.package = self._parse_qualified_name()
+                self._skip_to_newline()
+                continue
+            if token.value == "import":
+                self._skip_to_newline()
+                continue
             if token.value in {"class", "interface", "object"} or (
                 token.value in {"enum", "annotation"}
                 and self.token_at(1).value == "class"
@@ -860,6 +1015,81 @@ class SourceParser:
                     break
                 self.i += 1
         return types
+
+    def _next_significant_index(self, start: int | None = None) -> int:
+        index = self.i if start is None else start
+        while index < len(self.tokens) and self.tokens[index].kind == "NEWLINE":
+            index += 1
+        return min(index, len(self.tokens) - 1)
+
+    def _skip_token_group(self, index: int, opening: str, closing: str) -> int:
+        if index >= len(self.tokens) or self.tokens[index].value != opening:
+            return index
+        depth = 0
+        while index < len(self.tokens):
+            value = self.tokens[index].value
+            if value == opening:
+                depth += 1
+            elif value == closing:
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return index
+
+    def _modifier_starts_constructor(self, index: int) -> bool:
+        while (
+            index < len(self.tokens)
+            and self.tokens[index].kind == "IDENT"
+            and self.tokens[index].value in KOTLIN_MODIFIERS
+        ):
+            index += 1
+        return (
+            index < len(self.tokens)
+            and self.tokens[index].value in {"constructor", "("}
+        )
+
+    def _annotation_belongs_to_constructor(self, start: int | None = None) -> bool:
+        """Return whether the annotation at *start* is attached to a constructor.
+
+        This prevents a class with no body (``class Marker``) from swallowing
+        the ``@Entity`` annotation of the next declaration as a constructor
+        annotation.
+        """
+
+        index = self.i if start is None else start
+        if index >= len(self.tokens) or self.tokens[index].value != "@":
+            return False
+        index += 1
+        # Use-site target, including grouped annotations.
+        if (
+            index + 1 < len(self.tokens)
+            and self.tokens[index].kind == "IDENT"
+            and self.tokens[index + 1].value == ":"
+        ):
+            index += 2
+            if index < len(self.tokens) and self.tokens[index].value == "[":
+                index = self._skip_token_group(index, "[", "]")
+                index = self._next_significant_index(index)
+                return self.tokens[index].value in {"constructor", "("}
+        if index < len(self.tokens) and self.tokens[index].kind == "IDENT":
+            index += 1
+            while (
+                index + 1 < len(self.tokens)
+                and self.tokens[index].value == "."
+                and self.tokens[index + 1].kind == "IDENT"
+            ):
+                index += 2
+        if index < len(self.tokens) and self.tokens[index].value == "(":
+            index = self._skip_token_group(index, "(", ")")
+        index = self._next_significant_index(index)
+        if index >= len(self.tokens):
+            return False
+        return self.tokens[index].value in {"constructor", "(", ":"} or (
+            self.tokens[index].kind == "IDENT"
+            and self.tokens[index].value in KOTLIN_MODIFIERS
+            and self._modifier_starts_constructor(index)
+        )
 
     def _parse_kotlin_type(
         self, annotations: list[Annotation], modifiers: set[str]
@@ -877,18 +1107,51 @@ class SourceParser:
 
         fields: list[JavaField] = []
         constructor_params: list[JavaField] = []
+        # `class User protected constructor(...)`, `class User @Inject constructor(...)`
+        while True:
+            if self.current().kind == "NEWLINE":
+                next_index = self._next_significant_index()
+                next_token = self.tokens[next_index]
+                if next_token.value in {"(", ":", "{"} or (
+                    next_token.value == "constructor"
+                ) or (
+                    next_token.kind == "IDENT"
+                    and next_token.value in KOTLIN_MODIFIERS
+                    and self._modifier_starts_constructor(next_index)
+                ) or (
+                    next_token.value == "@"
+                    and self._annotation_belongs_to_constructor(next_index)
+                ):
+                    self.i = next_index
+                    continue
+                break
+            if self.current().value == "@":
+                if not self._annotation_belongs_to_constructor():
+                    break
+                self._parse_annotation_list()
+                continue
+            if self.current().kind == "IDENT" and (
+                self.current().value in KOTLIN_MODIFIERS
+                or self.current().value == "constructor"
+            ):
+                self.i += 1
+                continue
+            break
         if self.current().value == "(":
             fields, constructor_params = self._parse_kotlin_primary_constructor()
 
         supertypes: list[str] = []
+        next_index = self._next_significant_index()
+        if self.tokens[next_index].value in {":", "{"}:
+            self.i = next_index
         if self.current().value == ":":
             self.i += 1
             while True:
                 self.skip_newlines()
-                if self.current().value == "<":
-                    self._skip_angle()
                 if self.current().kind == "IDENT":
                     supertypes.append(self._parse_qualified_name())
+                    if self.current().value == "<":
+                        self._skip_angle()
                 # Skip constructor/interface arguments.
                 if self.current().value == "(":
                     self._skip_balanced("(", ")")
@@ -899,6 +1162,7 @@ class SourceParser:
 
         methods: list[JavaMethod] = []
         inner: list[JavaType] = []
+        outer = ".".join(self._type_path) if self._type_path else None
         body_index = self._find_type_body()
         if body_index is not None:
             self.i = body_index
@@ -907,7 +1171,11 @@ class SourceParser:
             else:
                 self.i = body_index
                 self.expect("{")
-                self._parse_kotlin_body(fields, methods, inner)
+                self._type_path.append(name)
+                try:
+                    self._parse_kotlin_body(fields, methods, inner)
+                finally:
+                    self._type_path.pop()
         _infer_kotlin_field_types(fields, constructor_params)
         return JavaType(
             kind=kind,
@@ -921,6 +1189,8 @@ class SourceParser:
             constructor_params=constructor_params,
             line=line,
             source=self.source,
+            package=self.package,
+            outer=outer,
         )
 
     def _parse_kotlin_primary_constructor(
@@ -931,6 +1201,8 @@ class SourceParser:
         self.expect("(")
         while True:
             self.skip_newlines()
+            if self.current().kind == "EOF":
+                break
             if self.current().value == ")":
                 self.i += 1
                 break
@@ -1005,6 +1277,15 @@ class SourceParser:
             if token.value == "}":
                 self.i += 1
                 return
+            if token.value == "object" and "companion" in modifiers:
+                self.i += 1
+                self.skip_newlines()
+                if self.current().kind == "IDENT":
+                    self.i += 1
+                self.skip_newlines()
+                if self.current().value == "{":
+                    self._skip_block()
+                continue
             if token.value in {"class", "interface", "object"} or (
                 token.value in {"enum", "annotation"}
                 and self.token_at(1).value == "class"
@@ -1237,9 +1518,9 @@ class SourceParser:
             if token.value == ";":
                 self.i += 1
                 return
-            if token.value in {"(", "[", "<"}:
+            if token.value in {"(", "["}:
                 depth += 1
-            elif token.value in {")", "]", ">"}:
+            elif token.value in {")", "]"}:
                 depth = max(0, depth - 1)
             elif token.value == "{":
                 self._skip_block()
@@ -1254,9 +1535,9 @@ class SourceParser:
             token = self.current()
             if token.kind == "EOF":
                 return
-            if token.value in {"(", "[", "<"}:
+            if token.value in {"(", "["}:
                 depth += 1
-            elif token.value in {")", "]", ">"}:
+            elif token.value in {")", "]"}:
                 if depth == 0 and token.value in extra:
                     return
                 depth = max(0, depth - 1)
@@ -1401,6 +1682,98 @@ def _parse_java_field_header(
                     line=segment[0].line,
                 )
             )
+    return fields
+
+
+def _parse_java_field_declaration(
+    tokens: list[Token],
+    annotations: list[Annotation],
+    modifiers: set[str],
+) -> list[JavaField]:
+    """Parse a Java field declaration that may contain several declarators.
+
+    Handles ``private int a = 1, b = 2;`` and ``int a[], b[] = ...;``.
+    """
+
+    segments: list[list[Token]] = []
+    current: list[Token] = []
+    angle = 0
+    paren = 0
+    bracket = 0
+    brace = 0
+    for token in tokens:
+        value = token.value
+        if value == "<":
+            angle += 1
+        elif value == ">":
+            angle = max(0, angle - 1)
+        elif value == "(":
+            paren += 1
+        elif value == ")":
+            paren = max(0, paren - 1)
+        elif value == "{":
+            brace += 1
+        elif value == "}":
+            brace = max(0, brace - 1)
+        elif value == "[":
+            bracket += 1
+        elif value == "]":
+            bracket = max(0, bracket - 1)
+        if (
+            value == ","
+            and angle == 0
+            and paren == 0
+            and bracket == 0
+            and brace == 0
+        ):
+            segments.append(current)
+            current = []
+            continue
+        current.append(token)
+    if current:
+        segments.append(current)
+    if not segments:
+        return []
+
+    def before_equals(segment: list[Token]) -> list[Token]:
+        depth = 0
+        for index, token in enumerate(segment):
+            if token.value in {"(", "[", "{"}:
+                depth += 1
+            elif token.value in {")", "]", "}"}:
+                depth = max(0, depth - 1)
+            elif token.value == "=" and depth == 0:
+                return segment[:index]
+        return segment
+
+    first_header = before_equals(segments[0])
+    first_fields = _parse_java_field_header(first_header, annotations, modifiers)
+    if not first_fields:
+        return []
+    base_type = first_fields[0].type
+    fields = list(first_fields)
+    for segment in segments[1:]:
+        header = before_equals(segment)
+        name_index = None
+        for index in range(len(header) - 1, -1, -1):
+            if header[index].kind == "IDENT":
+                name_index = index
+                break
+        if name_index is None:
+            continue
+        name = header[name_index].value
+        suffix = "".join(
+            token.value for token in header[name_index + 1 :] if token.value in {"[", "]"}
+        )
+        fields.append(
+            JavaField(
+                name=name,
+                type=base_type + suffix,
+                annotations=list(annotations),
+                modifiers=set(modifiers),
+                line=header[0].line if header else 0,
+            )
+        )
     return fields
 
 

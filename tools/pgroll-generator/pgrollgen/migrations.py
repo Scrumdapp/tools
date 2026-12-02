@@ -29,6 +29,10 @@ def scan_migrations(config: Config) -> tuple[list[MigrationFile], list[str]]:
     warnings: list[str] = []
     if not directory.exists():
         return [], warnings
+    if not directory.is_dir():
+        raise ConfigError(
+            f"migrations directory {directory} exists but is not a directory"
+        )
     try:
         regex = re.compile(config.migrations.version_regex)
     except re.error as exc:
@@ -43,14 +47,23 @@ def scan_migrations(config: Config) -> tuple[list[MigrationFile], list[str]]:
         match = regex.match(path.stem)
         if not match:
             warnings.append(
-                f"{path.name}: does not match migrations.version_regex; pgroll may still "
-                "apply it, but pgroll-generator will ignore it when numbering"
+                f"{path.name}: does not match migrations.version_regex; the file is "
+                "skipped during both version numbering and schema replay"
+            )
+            continue
+        if match.lastindex is None or match.group(1) is None:
+            warnings.append(
+                f"{path.name}: version regex must capture the version number; "
+                "the file is skipped"
             )
             continue
         try:
             version = int(match.group(1))
-        except (IndexError, ValueError):
-            warnings.append(f"{path.name}: version regex must capture the version number")
+        except (IndexError, TypeError, ValueError):
+            warnings.append(
+                f"{path.name}: version regex must capture an integer version number; "
+                "the file is skipped"
+            )
             continue
         files.append(MigrationFile(version=version, path=path, name=path.stem))
 
@@ -85,7 +98,7 @@ def render_filename(config: Config, version: int, name: str) -> str:
         filename = config.migrations.filename.format(
             version=version, name=slug, slug=slug
         )
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, IndexError, AttributeError) as exc:
         raise ConfigError(f"invalid migrations.filename: {exc}") from exc
     if "/" in filename or "\\" in filename or filename in {".", ".."}:
         raise ConfigError(
