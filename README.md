@@ -57,7 +57,7 @@ Some tools add extra packages or apps; check the tool's own `README.md` and
 
 | Tool | Description |
 | ---- | ----------- |
-| _none yet_ | |
+| [`pgroll-generator`](tools/pgroll-generator/README.md) | Generate pgroll migrations from Spring Data JPA / Hibernate entities |
 
 ## Contributing
 
