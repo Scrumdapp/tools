@@ -253,13 +253,17 @@ class GenerateCliTests(unittest.TestCase):
         root = copy_fixture("java-app")
         run_cli(root, "generate")
         config_path = root / "pgrollgen.toml"
-        config_path.write_text(
-            config_path.read_text(encoding="utf-8").replace(
-                '[migrations]\ndirectory = "migrations"',
-                '[migrations]\nallow_drop_column = false\ndirectory = "migrations"',
-            ),
-            encoding="utf-8",
+        original = config_path.read_text(encoding="utf-8")
+        edited = original.replace(
+            '[migrations]\ndirectory = "migrations"',
+            '[migrations]\nallow_drop_column = false\ndirectory = "migrations"',
         )
+        # Fail loudly if the fixture's [migrations] header ever drifts;
+        # otherwise the replace could silently become a no-op and the test
+        # would only cover the (false) default, not an explicit opt-out.
+        self.assertNotEqual(edited, original)
+        self.assertIn("allow_drop_column = false", edited)
+        config_path.write_text(edited, encoding="utf-8")
         self._remove_display_name(root)
         refused = run_cli(root, "generate")
         self.assertEqual(refused.returncode, 2)
@@ -270,6 +274,11 @@ class GenerateCliTests(unittest.TestCase):
         operation = latest["operations"][0]["drop_column"]
         self.assertEqual(operation["column"], "display_name")
         self.assertEqual(operation["down"], "NULL")
+
+        # The forced drop replays cleanly and nothing is planned back, even
+        # though the config still refuses drops.
+        again = run_cli(root, "generate", "--check")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 
     def test_json_output_format_and_incremental_replay(self):
         root = copy_fixture("java-app")
