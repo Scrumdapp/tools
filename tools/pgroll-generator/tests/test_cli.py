@@ -219,9 +219,7 @@ class GenerateCliTests(unittest.TestCase):
         again = run_cli(root, "generate", "--check")
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 
-    def test_drops_require_flag(self):
-        root = copy_fixture("java-app")
-        run_cli(root, "generate")
+    def _remove_display_name(self, root: Path) -> None:
         source = root / "src/main/java/com/example/domain/User.java"
         text = source.read_text(encoding="utf-8")
         text = text.replace(
@@ -232,6 +230,11 @@ class GenerateCliTests(unittest.TestCase):
             "",
         )
         source.write_text(text, encoding="utf-8")
+
+    def test_drops_require_flag(self):
+        root = copy_fixture("java-app")
+        run_cli(root, "generate")
+        self._remove_display_name(root)
         refused = run_cli(root, "generate")
         self.assertEqual(refused.returncode, 2)
         self.assertIn("allow_drop_column", refused.stderr)
@@ -243,6 +246,37 @@ class GenerateCliTests(unittest.TestCase):
         self.assertEqual(operation["down"], "NULL")
 
         # Re-running after drop_column is idempotent.
+        again = run_cli(root, "generate", "--check")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
+    def test_allow_drops_flag_overrides_config(self):
+        root = copy_fixture("java-app")
+        run_cli(root, "generate")
+        config_path = root / "pgrollgen.toml"
+        original = config_path.read_text(encoding="utf-8")
+        edited = original.replace(
+            '[migrations]\ndirectory = "migrations"',
+            '[migrations]\nallow_drop_column = false\ndirectory = "migrations"',
+        )
+        # Fail loudly if the fixture's [migrations] header ever drifts;
+        # otherwise the replace could silently become a no-op and the test
+        # would only cover the (false) default, not an explicit opt-out.
+        self.assertNotEqual(edited, original)
+        self.assertIn("allow_drop_column = false", edited)
+        config_path.write_text(edited, encoding="utf-8")
+        self._remove_display_name(root)
+        refused = run_cli(root, "generate")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("allow_drop_column", refused.stderr)
+        forced = run_cli(root, "generate", "--allow-drops")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        latest = read_yaml(migration_files(root)[-1])
+        operation = latest["operations"][0]["drop_column"]
+        self.assertEqual(operation["column"], "display_name")
+        self.assertEqual(operation["down"], "NULL")
+
+        # The forced drop replays cleanly and nothing is planned back, even
+        # though the config still refuses drops.
         again = run_cli(root, "generate", "--check")
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 

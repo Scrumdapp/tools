@@ -56,7 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument(
         "--allow-drops",
         action="store_true",
-        help="allow dropping tables/columns/sequences for this run",
+        help="force dropping tables/columns/sequences for this run, "
+        "even when disabled in the config",
     )
     generate.add_argument(
         "--json",

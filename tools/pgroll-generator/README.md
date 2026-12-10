@@ -363,7 +363,9 @@ By default the generator is additive:
 - type changes use `CAST(old AS new)` / `CAST(new AS old)` backfills
 - `NOT NULL` changes backfill with `COALESCE(column, <value>)`
 - drops require `allow_drop_table`, `allow_drop_column` or
-  `allow_drop_sequence` (or `generate --allow-drops`)
+  `allow_drop_sequence` (or `generate --allow-drops`, which forces drops of
+  tables/columns/sequences on for that single run, even when the config
+  disables them)
 - removing unique/foreign-key constraints is refused; write a manual migration
 - table and column renames are detected structurally from the replayed
   migrations and emitted as `rename_table` / `rename_column`
