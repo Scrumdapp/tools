@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openapi-docgen"
+version = "0.1.0"
+description = "Generate Scrumdapp API documentation (Obsidian markdown) from OpenAPI specs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-only" }
+authors = [{ name = "openapi-docgen contributors" }]
+keywords = ["openapi", "swagger", "springdoc", "documentation", "obsidian"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: OS Independent",
+  "Topic :: Documentation",
+]
+# PyYAML is only needed for YAML specs; JSON specs work with the stdlib alone.
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6"]
+
+[project.scripts]
+openapi-docgen = "openapidocgen.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["openapidocgen*"]

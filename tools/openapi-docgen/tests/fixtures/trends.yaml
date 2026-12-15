@@ -1,0 +1,62 @@
+openapi: 3.0.3
+info:
+  title: Trends service
+  version: "1"
+paths:
+  /api/groups/{groupId}/trends/{userId}/summary:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: {type: integer, format: int64}
+    get:
+      tags: [Persoonlijke trends]
+      summary: Algemene trends overzicht
+      operationId: getSummary
+      x-access:
+        - Gebruiker moet toegang hebben tot de groep
+        - "`STUDENT`: Alleen toegang tot eigen summary"
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          description: "`@me` refereert naar huidige gebruiker"
+          schema: {type: string}
+          example: "@me"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Summary"}
+        "404":
+          description: USER_NOT_FOUND
+  /api/groups/{groupId}/trends/{userId}/mood:
+    get:
+      tags: [Persoonlijke trends]
+      operationId: getMood
+      parameters:
+        - {name: groupId, in: path, required: true, schema: {type: integer, format: int64}}
+        - {name: userId, in: path, required: true, schema: {type: integer, format: int64}}
+        - {name: fromDate, in: query, required: true, schema: {type: string, format: date}}
+        - {name: toDate, in: query, required: true, schema: {type: string, format: date}}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  average: {type: number, format: double}
+                  count: {type: integer, format: int32}
+components:
+  schemas:
+    Summary:
+      type: object
+      properties:
+        stars:
+          type: object
+          properties:
+            average: {type: number, format: double, example: 3.8}
+            count: {type: integer, format: int32, example: 23}

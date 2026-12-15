@@ -1,0 +1,10 @@
+# Example configuration: generates docs/ from the springdoc spec in this folder.
+# In a real setup `output` points to the Api folder of the documentation vault
+# and `spec` to a running service, e.g. "http://localhost:3000/v3/api-docs".
+output = "docs"
+base_url = "https://scrumd.app/api"
+author = "openapi-docgen"
+
+[[service]]
+name = "Checkpoint service"
+spec = "openapi.json"

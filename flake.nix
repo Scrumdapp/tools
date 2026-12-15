@@ -14,6 +14,9 @@
     pgroll-generator.url = "path:./tools/pgroll-generator";
     pgroll-generator.inputs.nixpkgs.follows = "nixpkgs";
     pgroll-generator.inputs.flake-utils.follows = "flake-utils";
+    openapi-docgen.url = "path:./tools/openapi-docgen";
+    openapi-docgen.inputs.nixpkgs.follows = "nixpkgs";
+    openapi-docgen.inputs.flake-utils.follows = "flake-utils";
   };
 
   outputs = { self, nixpkgs, flake-utils, ... }@inputs:
@@ -26,6 +29,7 @@
         toolInputs = {
           # jsonfmt = inputs.jsonfmt;
           pgroll-generator = inputs.pgroll-generator;
+          openapi-docgen = inputs.openapi-docgen;
         };
 
         # The packaged (buildable) version of each tool.
