@@ -57,8 +57,28 @@
       "inputs": {
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
-        "pgroll-generator": "pgroll-generator"
+        "pgroll-generator": "pgroll-generator",
+        "spring-client-generator": "spring-client-generator"
       }
+    },
+    "spring-client-generator": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./tools/spring-client-generator",
+        "type": "path"
+      },
+      "original": {
+        "path": "./tools/spring-client-generator",
+        "type": "path"
+      },
+      "parent": []
     },
     "systems": {
       "locked": {

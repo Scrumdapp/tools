@@ -58,6 +58,7 @@ Some tools add extra packages or apps; check the tool's own `README.md` and
 | Tool | Description |
 | ---- | ----------- |
 | [`pgroll-generator`](tools/pgroll-generator/README.md) | Generate pgroll migrations from Spring Data JPA / Hibernate entities |
+| [`spring-client-generator`](tools/spring-client-generator/README.md) | Generate Spring (Kotlin) request services from OpenAPI specifications |
 
 ## Contributing
 

@@ -1,0 +1,11 @@
+# Generates @HttpExchange interfaces from the same specification.
+input = "openapi.yaml"
+
+[output]
+directory = "src/main/kotlin"
+package = "com.example.petstore.http"
+
+[generator]
+style = "http-interface"
+name = "PetstoreHttp"
+base_url_property = "petstore.base-url"
