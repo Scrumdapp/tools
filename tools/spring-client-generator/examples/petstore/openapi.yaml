@@ -1,0 +1,422 @@
+openapi: 3.1.0
+info:
+  title: Petstore
+  version: 1.2.0
+  description: A pet store API that exercises most of what the generator supports.
+servers:
+  - url: "{scheme}://petstore.example.com/v1"
+    variables:
+      scheme:
+        default: https
+tags:
+  - name: pets
+    description: Everything about your pets.
+  - name: store
+    description: Orders and inventory.
+paths:
+  /pets:
+    get:
+      tags: [pets]
+      operationId: listPets
+      summary: List all pets
+      parameters:
+        - name: limit
+          in: query
+          description: How many items to return at one time (max 100).
+          schema:
+            type: integer
+            format: int32
+            maximum: 100
+        - name: status
+          in: query
+          description: Only pets with one of these statuses.
+          schema:
+            type: array
+            items:
+              $ref: "#/components/schemas/PetStatus"
+        - name: tags
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              type: string
+        - name: q
+          in: query
+          description: Free text search; may contain reserved characters.
+          schema:
+            type: string
+        - name: filter
+          in: query
+          style: deepObject
+          explode: true
+          description: Sent as filter[born_after]=...&filter[names][0]=...
+          schema:
+            type: object
+            properties:
+              born_after:
+                type: string
+                format: date
+              names:
+                type: array
+                items:
+                  type: string
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: A paged array of pets.
+          headers:
+            x-next:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Pet"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [pets]
+      operationId: createPet
+      summary: Create a pet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewPet"
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+  /pets/{petId}:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        description: The id of the pet.
+        schema:
+          type: integer
+          format: int64
+    get:
+      tags: [pets]
+      operationId: getPet
+      responses:
+        "200":
+          description: The pet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+        "404":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [pets]
+      operationId: update-pet
+      description: Partially update a pet.
+      requestBody:
+        content:
+          application/merge-patch+json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                status:
+                  $ref: "#/components/schemas/PetStatus"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+        "204":
+          description: Nothing changed.
+    delete:
+      tags: [pets]
+      operationId: deletePet
+      deprecated: true
+      parameters:
+        - name: session
+          in: cookie
+          schema:
+            type: string
+        - name: hard
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "204":
+          description: Deleted.
+  /pets/{petId}/photo:
+    put:
+      tags: [pets]
+      operationId: uploadPhoto
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                caption:
+                  type: string
+                metadata:
+                  $ref: "#/components/schemas/PhotoMetadata"
+            encoding:
+              metadata:
+                contentType: application/json
+      responses:
+        "204":
+          description: Uploaded.
+    get:
+      tags: [pets]
+      operationId: downloadPhoto
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: The photo.
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+  /store/orders:
+    post:
+      tags: [store]
+      operationId: placeOrder
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [petId, quantity]
+              properties:
+                petId:
+                  type: integer
+                  format: int64
+                quantity:
+                  type: integer
+                shipDate:
+                  type: string
+                  format: date-time
+                express:
+                  type: boolean
+                metadata:
+                  type: object
+                  additionalProperties:
+                    type: string
+            encoding:
+              metadata:
+                style: deepObject
+                explode: true
+      responses:
+        "200":
+          description: The order.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/order.yaml#/Order"
+  /store/inventory:
+    get:
+      tags: [store]
+      operationId: getInventory
+      responses:
+        "200":
+          description: Quantities by status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: integer
+                  format: int32
+  /store/payments:
+    post:
+      tags: [store]
+      operationId: pay
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Payment"
+      responses:
+        "200":
+          description: Accepted payment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+  /health:
+    get:
+      operationId: health
+      responses:
+        "200":
+          description: Plain text status.
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  parameters:
+    RequestId:
+      name: X-Request-ID
+      in: header
+      description: Correlation id echoed by the server.
+      schema:
+        type: string
+        format: uuid
+  responses:
+    Error:
+      description: Unexpected error.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    PetStatus:
+      type: string
+      description: Lifecycle state of a pet.
+      enum: [available, pending, sold, in-review]
+    PetId:
+      type: integer
+      format: int64
+    Pet:
+      type: object
+      description: A pet; the concrete kind is selected by `petType`.
+      required: [id, name, petType]
+      discriminator:
+        propertyName: petType
+        mapping:
+          cat: "#/components/schemas/Cat"
+          dog: "#/components/schemas/Dog"
+      properties:
+        id:
+          $ref: "#/components/schemas/PetId"
+        name:
+          type: string
+        petType:
+          type: string
+        status:
+          $ref: "#/components/schemas/PetStatus"
+        tags:
+          type: [array, "null"]
+          items:
+            type: string
+        born_at:
+          type: string
+          format: date
+        class:
+          type: string
+          description: Taxonomic class; a Kotlin keyword as property name.
+        attributes:
+          type: object
+          additionalProperties: true
+    Cat:
+      description: A cat.
+      allOf:
+        - $ref: "#/components/schemas/Pet"
+        - type: object
+          properties:
+            indoor:
+              type: boolean
+            huntingSkill:
+              type: string
+              enum: [clueless, lazy, adventurous, aggressive]
+    Dog:
+      description: A dog.
+      allOf:
+        - $ref: "#/components/schemas/Pet"
+        - type: object
+          required: [packSize]
+          properties:
+            packSize:
+              type: integer
+              format: int32
+            in:
+              type: string
+              description: Another keyword.
+    NewPet:
+      type: object
+      required: [name, petType]
+      properties:
+        name:
+          type: string
+        petType:
+          type: string
+          enum: [cat, dog]
+        status:
+          $ref: "#/components/schemas/PetStatus"
+        weightKg:
+          type: number
+          format: double
+        nickname:
+          type: ["string", "null"]
+    PhotoMetadata:
+      type: object
+      properties:
+        takenAt:
+          type: string
+          format: date-time
+        camera:
+          type: string
+    Payment:
+      description: Either a card or a bank transfer.
+      oneOf:
+        - $ref: "#/components/schemas/CardPayment"
+        - $ref: "#/components/schemas/BankTransfer"
+    CardPayment:
+      type: object
+      required: [cardNumber, amount]
+      properties:
+        cardNumber:
+          type: string
+        amount:
+          type: number
+    BankTransfer:
+      type: object
+      required: [iban, amount]
+      properties:
+        iban:
+          type: string
+        amount:
+          type: number
+    Error:
+      type: object
+      required: [title, status]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string

@@ -1,0 +1,9 @@
+# Generates RestClient-based request services into the example Gradle project.
+input = "openapi.yaml"
+
+[output]
+directory = "src/main/kotlin"
+package = "com.example.petstore.client"
+
+[generator]
+style = "rest-client"

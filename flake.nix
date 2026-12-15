@@ -14,6 +14,9 @@
     pgroll-generator.url = "path:./tools/pgroll-generator";
     pgroll-generator.inputs.nixpkgs.follows = "nixpkgs";
     pgroll-generator.inputs.flake-utils.follows = "flake-utils";
+    spring-client-generator.url = "path:./tools/spring-client-generator";
+    spring-client-generator.inputs.nixpkgs.follows = "nixpkgs";
+    spring-client-generator.inputs.flake-utils.follows = "flake-utils";
   };
 
   outputs = { self, nixpkgs, flake-utils, ... }@inputs:
@@ -26,6 +29,7 @@
         toolInputs = {
           # jsonfmt = inputs.jsonfmt;
           pgroll-generator = inputs.pgroll-generator;
+          spring-client-generator = inputs.spring-client-generator;
         };
 
         # The packaged (buildable) version of each tool.

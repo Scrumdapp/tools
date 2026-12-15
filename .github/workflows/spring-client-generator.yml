@@ -1,0 +1,122 @@
+name: spring-client-generator CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/spring-client-generator/**"
+      - ".github/workflows/spring-client-generator.yml"
+      - "flake.nix"
+      - "flake.lock"
+  pull_request:
+    paths:
+      - "tools/spring-client-generator/**"
+      - ".github/workflows/spring-client-generator.yml"
+      - "flake.nix"
+      - "flake.lock"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: tools/spring-client-generator
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Example sources are up to date
+        run: |
+          springclientgen --version
+          springclientgen -c examples/petstore/springclientgen.toml generate --check
+          springclientgen -c examples/petstore/springclientgen-http.toml generate --check
+
+  kotlin:
+    name: kotlin (Spring Boot ${{ matrix.boot }}, Kotlin ${{ matrix.kotlin }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - boot: "3.5.16"
+            kotlin: "2.2.21"
+          - boot: "4.2.0"
+            kotlin: "2.4.21"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Regenerate the example sources
+        run: |
+          python -m pip install -e .
+          cd examples/petstore
+          springclientgen generate
+          springclientgen -c springclientgen-http.toml generate
+          git diff --exit-code -- .
+
+      - name: Compile (warnings are errors) and run against a mocked server
+        working-directory: tools/spring-client-generator/examples/petstore
+        run: gradle test --console=plain -PspringBootVersion=${{ matrix.boot }} -PkotlinVersion=${{ matrix.kotlin }}
+
+  nix:
+    name: nix build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build package and run tests as a Nix check
+        run: nix build .#default .#checks.x86_64-linux.default -L
+
+      - name: Run the packaged app
+        run: nix run . -- --version
+
+      - name: Root flake check and build
+        working-directory: .
+        run: |
+          nix flake check
+          nix build .#spring-client-generator -L
+          nix run .#spring-client-generator -- --version
