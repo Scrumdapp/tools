@@ -57,6 +57,7 @@ Some tools add extra packages or apps; check the tool's own `README.md` and
 
 | Tool | Description |
 | ---- | ----------- |
+| [`openapi-docgen`](tools/openapi-docgen/README.md) | Generate the API documentation (Obsidian markdown) from OpenAPI specs |
 | [`pgroll-generator`](tools/pgroll-generator/README.md) | Generate pgroll migrations from Spring Data JPA / Hibernate entities |
 
 ## Contributing
